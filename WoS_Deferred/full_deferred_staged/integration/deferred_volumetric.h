@@ -294,7 +294,7 @@ static bool Render(IDirect3DDevice9* d,IDirect3DTexture9* hdr,IDirect3DTexture9*
         check(d->SetPixelShaderConstantF(29,scatter,1));
         check(d->SetPixelShaderConstantF(30,march,1));
         check(d->SetPixelShaderConstantF(31,composite,1));
-        const float fog[4]={fogEnabled?fogDensity:0.f,fogStart,fogDistance,0.f};
+        const float fog[4]={fogEnabled?fogDensity:0.f,fogStart,fogDistance,WosCascadeShadow::NoiseFrame()};
         const float fogAmbient[4]={fogColour[0],fogColour[1],fogColour[2],0.f};
         check(d->SetPixelShaderConstantF(32,fog,1));
         check(d->SetPixelShaderConstantF(33,fogAmbient,1));

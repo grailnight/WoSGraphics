@@ -304,6 +304,7 @@ static void LoadSettings(){
     WosCascadeShadow::distance=ReadSetting("Cascades","Distance",WosCascadeShadow::distance,20,400);
     WosCascadeShadow::stagger=int(ReadSetting("Cascades","Stagger",float(WosCascadeShadow::stagger),0,2));
     WosCascadeShadow::saCasters=ReadSetting("Cascades","SaCasters",WosCascadeShadow::saCasters?1.f:0.f,0,1)>=.5f;
+    WosCascadeShadow::temporalNoise=ReadSetting("Cascades","TemporalNoise",WosCascadeShadow::temporalNoise?1.f:0.f,0,1)>=.5f;
     WosCascadeShadow::sunAngle=ReadSetting("Cascades","SunAngle",WosCascadeShadow::sunAngle,0,.2f);
     WosCascadeShadow::searchDistance=ReadSetting("Cascades","SearchDistance",WosCascadeShadow::searchDistance,1,120);
     WosCascadeShadow::depthBias=ReadSetting("Cascades","DepthBias",WosCascadeShadow::depthBias,0,2);
@@ -417,7 +418,7 @@ static void SaveSettings(){
     put("SkyHeight","RayLength",WosSkyHeight::rayLength);put("SkyHeight","Interval",float(WosSkyHeight::interval));
     put("Cache","Eligibility",WosDeferredShadow::requested?1.f:0.f);
     put("Cascades","Enabled",WosCascadeShadow::enabled?1.f:0.f);put("Cascades","Mode",float(WosCascadeShadow::mode));
-    put("Cascades","Resolution",float(WosCascadeShadow::resolution));put("Cascades","Distance",WosCascadeShadow::distance);put("Cascades","Stagger",float(WosCascadeShadow::stagger));put("Cascades","SaCasters",WosCascadeShadow::saCasters?1.f:0.f);
+    put("Cascades","Resolution",float(WosCascadeShadow::resolution));put("Cascades","Distance",WosCascadeShadow::distance);put("Cascades","Stagger",float(WosCascadeShadow::stagger));put("Cascades","SaCasters",WosCascadeShadow::saCasters?1.f:0.f);put("Cascades","TemporalNoise",WosCascadeShadow::temporalNoise?1.f:0.f);
     put("Cascades","SunAngle",WosCascadeShadow::sunAngle);put("Cascades","SearchDistance",WosCascadeShadow::searchDistance);
     put("Cascades","DepthBias",WosCascadeShadow::depthBias);put("Cascades","NormalBias",WosCascadeShadow::normalBias);
     put("Cascades","Strength",WosCascadeShadow::strength);
@@ -796,7 +797,7 @@ static bool Flush(IDirect3DDevice9*d){
         }
         // Zero strength, or no buffer, leaves the resolve reproducing its
         // previous output bit for bit rather than multiplying by a rounded one.
-        float ambient[4]={ambientReady?ambientStrength:0.f,0,lampSmooth,0};
+        float ambient[4]={ambientReady?ambientStrength:0.f,0,lampSmooth,WosCascadeShadow::NoiseFrame()};
         check(d->SetPixelShaderConstantF(28,ambient,1));
         check(d->SetTexture(8,ambientReady?ambientFullTexture:nullptr));
         check(d->SetSamplerState(8,D3DSAMP_MINFILTER,D3DTEXF_POINT));check(d->SetSamplerState(8,D3DSAMP_MAGFILTER,D3DTEXF_POINT));

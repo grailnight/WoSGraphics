@@ -1495,7 +1495,7 @@ static void Draw(IDirect3DDevice9*d,bool bloom){
     hdr->Release();
 }
 }
-static void RendererFrameEnd(){WosSmaa::FrameEnd();WosTaa::FrameEnd();WosDlss::FrameEnd();WosNativeClear::BeginIfActive();WosNativeClear::Finish("PRESENT");WosNormals::FrameEnd();WosPCSS::FrameEnd();WosCascadeProbe::FrameEnd();WosCascadeMaterial::FrameEnd();WosRSMGeometry::FrameEnd();WosIndirect::FrameEnd();WosNativeMaterialContext::Finish("PRESENT");WosNativeRSM::FrameEnd();WosDeferred::FrameEnd();WosCascadeShadowBridge::Arm();WosCloudSunSync::Reset();}
+static void RendererFrameEnd(){WosSmaa::FrameEnd();WosTaa::FrameEnd();WosCascadeShadow::temporalResolve=WosTaa::frame.active;WosDlss::FrameEnd();WosNativeClear::BeginIfActive();WosNativeClear::Finish("PRESENT");WosNormals::FrameEnd();WosPCSS::FrameEnd();WosCascadeProbe::FrameEnd();WosCascadeMaterial::FrameEnd();WosRSMGeometry::FrameEnd();WosIndirect::FrameEnd();WosNativeMaterialContext::Finish("PRESENT");WosNativeRSM::FrameEnd();WosDeferred::FrameEnd();WosCascadeShadowBridge::Arm();WosCloudSunSync::Reset();}
 
 
 // Constructed before the other draw scopes, destroyed after they restore state.
@@ -2002,6 +2002,8 @@ static void DrawShadowTab(bool &deferredChanged)
         deferredChanged |= ImGui::Checkbox("SA district shadow casters", &WosCascadeShadow::saCasters);
         ImGui::TextDisabled("SA casters: %u available, %u draws, %u culled", WosShadowWork::cpuLast.saAvailable, WosShadowWork::cpuLast.saDraws, WosShadowWork::cpuLast.saCulled);
 #endif
+        deferredChanged |= ImGui::Checkbox("Temporal shadow and shaft noise", &WosCascadeShadow::temporalNoise);
+        ImGui::TextDisabled("%s", WosCascadeShadow::temporalResolve ? "Noise moves every frame; TAA averages it" : "Noise held still: no temporal resolve this frame");
         deferredChanged |= ImGui::SliderFloat("Sun angular size", &WosCascadeShadow::sunAngle, 0.f, .2f);
         deferredChanged |= ImGui::SliderFloat("Blocker search distance", &WosCascadeShadow::searchDistance, 1.f, 120.f);
         deferredChanged |= ImGui::SliderFloat("Cascade depth bias", &WosCascadeShadow::depthBias, 0.f, 2.f);

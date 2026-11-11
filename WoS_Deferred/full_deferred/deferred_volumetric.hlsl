@@ -29,14 +29,16 @@ float4 Scatter : register(c29);
 float4 March : register(c30);
 // Additional homogeneous atmosphere. Attenuate each scattering sample by
 // its own distance to the eye, not by the depth of the background surface.
-float4 Fog : register(c32); // extinction, start distance, maximum distance
+// w = step jitter frame: 0 keeps the pattern fixed, otherwise it shifts every
+// frame and TAA averages the step offsets (sent only while TAA resolves).
+float4 Fog : register(c32); // extinction, start distance, maximum distance, noise frame
 #include "deferred_height_fog.hlsl"
 // Local point lights (deferred_light_shafts.hlsl): c36..c39, c40..c88, s9/s10.
 #include "deferred_light_shafts.hlsl"
 
 float Hash(float2 uv)
 {
-    float2 pixel = uv / March.zw;
+    float2 pixel = uv / March.zw + Fog.w * 5.588238;
     return frac(52.9829189 * frac(0.06711056 * pixel.x + 0.00583715 * pixel.y));
 }
 // One tap per step. A point in air has no normal, so the normal offset the

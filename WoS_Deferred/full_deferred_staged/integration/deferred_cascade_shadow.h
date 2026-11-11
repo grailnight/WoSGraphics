@@ -38,6 +38,14 @@ static float boundaryDither=.06f;
 static int stagger=1;
 // GTA SA district casters from SA_CollisionLoader (inert without that DLL).
 static bool saCasters=true;
+// Per-frame shift of the PCSS rotation, the cascade boundary dither and the
+// volumetric step jitter. A fixed pattern is grain that no later pass removes;
+// a moving one is integrated by TAA. Without a temporal resolve it would only
+// flicker, so the host reports each frame whether one is running.
+static bool temporalNoise=true;      // [Cascades] TemporalNoise
+static bool temporalResolve=false;   // set by the host at frame end
+static unsigned noiseFrame=0;
+static float NoiseFrame(){return temporalNoise&&temporalResolve?float(1u+noiseFrame%63u):0.f;}
 static unsigned staggerUpdated=4,staggerForced=0;
 
 // Host seam: the deferred runtime publishes its busy flag so that resource
@@ -243,6 +251,7 @@ static bool EndReplay(){
 static bool Armed(){return enabled&&mode>0&&hostActive&&*hostActive;}
 static unsigned TileRequest(){return unsigned(resolution<64?64:(resolution>2048?2048:resolution));}
 static void FrameEnd(){
+    ++noiseFrame;
     lastRenders=frameRenders;frameRenders=0;lastBinds=frameBinds;frameBinds=0;
     if(!enabled||mode<=0){status="Cascade shadows OFF";return;}
     if(!atlas)status="Cascade shadows: atlas unavailable";

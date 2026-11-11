@@ -40,7 +40,10 @@ float4 SunShadow : register(c26);
 // depth bias in world units, normal bias in texels, half an atlas texel,
 // cascade boundary dither band in clip units
 float4 ShadowBias : register(c27);
-// x = ambient occlusion strength, 0 disables the term exactly.
+// x = ambient occlusion strength, 0 disables the term exactly. z = soft lamp
+// falloff. w = shadow noise frame: 0 keeps the per-pixel pattern fixed, any
+// other value shifts it so that TAA averages the PCSS rotation and the cascade
+// boundary dither over frames (the runtime sends it only while TAA resolves).
 float4 Ambient : register(c28);
 
 // Vogel disks: even coverage at every tap count, and rotating one per pixel
@@ -75,7 +78,7 @@ float3 Evaluate(float3 n, float3 v, float3 l, float3 radiance, float3 rho, float
 }
 float Hash(float2 uv)
 {
-    float2 pixel = uv / Screen.xy;
+    float2 pixel = uv / Screen.xy + Ambient.w * 5.588238;
     return frac(52.9829189 * frac(0.06711056 * pixel.x + 0.00583715 * pixel.y));
 }
 // Percentage-closer soft shadows for one cascade. Blocker search first, then a
