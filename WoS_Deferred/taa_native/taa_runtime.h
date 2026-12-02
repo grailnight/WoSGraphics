@@ -122,6 +122,7 @@ static void ReleaseTwins() {
 struct JitterScope {
     IDirect3DDevice9* d = nullptr;
     IDirect3DVertexShader9* original = nullptr;
+    bool ownOriginal = false;
     Twin* twin = nullptr;
     JitterScope(IDirect3DDevice9* device, bool eligible) {
         if (!eligible || !frame.active || !enabled || faulted) return;
@@ -137,28 +138,30 @@ struct JitterScope {
                depth.Format == D3DFORMAT(MAKEFOURCC('I', 'N', 'T', 'Z')) && depth.Width == color.Width && depth.Height == color.Height;
         Release(rt); Release(ds);
         if (!main) return;
-        if (FAILED(device->GetVertexShader(&original)) || !original) { Release(original); ++unjitteredDraws; return; }
+        if (!WosDeferredShadow::PeekVertexShader(original)) {
+            if (FAILED(device->GetVertexShader(&original))) original = nullptr;
+            else ownOriginal = true;
+        }
+        if (!original) { if (ownOriginal) Release(original); ++unjitteredDraws; return; }
         twin = TwinFor(device, original);
         if (!twin) { ++unjitteredDraws; return; }
         d = device;
     }
     template<class F> HRESULT Draw(F&& draw) {
         if (!twin || !host.setVS) return draw();
-        float saved[4] = {};
+        // twin->reg is proven unused by the shader in WosTaaPatch::Patch, so we
+        // do not need to GetVertexShaderConstantF + restore it on every draw.
         const float jitter[4] = { frame.ndc[0], frame.ndc[1], 0.0f, 0.0f };
-        if (FAILED(d->GetVertexShaderConstantF(twin->reg, saved, 1))) return draw();
         if (FAILED(d->SetVertexShaderConstantF(twin->reg, jitter, 1)) || FAILED(host.setVS(d, twin->shader))) {
-            d->SetVertexShaderConstantF(twin->reg, saved, 1);
             host.setVS(d, original);
             return draw();
         }
         const HRESULT hr = draw();
         host.setVS(d, original);
-        d->SetVertexShaderConstantF(twin->reg, saved, 1);
         ++jitteredDraws;
         return hr;
     }
-    ~JitterScope() { Release(original); }
+    ~JitterScope() { if (ownOriginal) Release(original); }
 };
 
 // -------------------------------------------------------------------- resolve
@@ -168,7 +171,9 @@ struct Resources {
     IDirect3DTexture9* color = nullptr, * history[2] = {};
     IDirect3DSurface9* colorRT = nullptr, * historyRT[2] = {};
     IDirect3DPixelShader9* resolvePS = nullptr, * presentPS = nullptr;
+    IDirect3DStateBlock9* stateBlock = nullptr;
     void Clear() {
+        Release(stateBlock);
         Release(colorRT); Release(color);
         for (int i = 0; i < 2; ++i) { Release(historyRT[i]); Release(history[i]); }
         Release(resolvePS); Release(presentPS);
@@ -218,14 +223,17 @@ static bool Ensure(IDirect3DDevice9* d, const D3DSURFACE_DESC& desc) {
 
 // D3DSBT_ALL omits render targets and depth surfaces. Keep those explicitly.
 struct State {
-    IDirect3DDevice9* d; IDirect3DStateBlock9* block = nullptr;
+    IDirect3DDevice9* d; IDirect3DStateBlock9* block = nullptr; bool borrowed = false;
     IDirect3DSurface9* rt[4] = {}, * depth = nullptr;
     D3DVIEWPORT9 vp = {}; bool valid = false;
     explicit State(IDirect3DDevice9* dev) : d(dev) {
         for (UINT i = 0; i < 4; ++i) { HRESULT hr = d->GetRenderTarget(i, &rt[i]); if (FAILED(hr) && (i == 0 || hr != D3DERR_NOTFOUND)) return; }
         HRESULT hr = d->GetDepthStencilSurface(&depth); if (FAILED(hr) && hr != D3DERR_NOTFOUND) return;
         if (FAILED(d->GetViewport(&vp))) return;
-        valid = SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &block)) && SUCCEEDED(block->Capture());
+        if (r.owner == d && r.stateBlock) { block = r.stateBlock; borrowed = true; }
+        else if (r.owner == d && SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &r.stateBlock))) { block = r.stateBlock; borrowed = true; }
+        else if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &block))) return;
+        valid = SUCCEEDED(block->Capture());
     }
     bool Restore() {
         bool ok = true; auto check = [&](HRESULT h) { ok = SUCCEEDED(h) && ok; };
@@ -236,7 +244,7 @@ struct State {
         check(d->SetDepthStencilSurface(depth)); check(block->Apply()); check(d->SetViewport(&vp));
         return ok;
     }
-    ~State() { Release(block); for (auto*& p : rt) Release(p); Release(depth); }
+    ~State() { if (!borrowed) Release(block); for (auto*& p : rt) Release(p); Release(depth); }
 };
 
 inline bool Inverse(const double m[16], double out[16]) {

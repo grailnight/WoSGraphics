@@ -47,33 +47,5 @@ float3 RainNormal(float3 world,float3 n,float puddle) {
     float2 ripple=delta/max(radius,.01)*ring*(1-phase)*.035*RainSurface.w;
     return normalize(lerp(n,float3(ripple.x,1,ripple.y),puddle));
 }
-// Source is the batch HDR snapshot. No history, no off-screen scene lookup.
-// Confidence falls to zero at screen borders and depth discontinuities.
-float4 RainSSR(float3 position,float3 n,float3 v) {
-    float3 ray=reflect(-v,n);
-    float3 start=position+n*.08;
-    float previous=-1;
-    [loop] for(int i=0;i<24;++i) {
-        float t=(i+1)/24.0;
-        float3 q=start+ray*(.15+t*t*RainReflection.z);
-        float4 q4=float4(q,1);
-        float4 c=float4(dot(ForwardVP[0],q4),dot(ForwardVP[1],q4),dot(ForwardVP[2],q4),dot(ForwardVP[3],q4));
-        if(c.w<=.001) break;
-        float2 uv=float2(c.x,-c.y)/c.w*.5+.5;
-        if(any(uv<=0)||any(uv>=1)||c.z/c.w<=0||c.z/c.w>=1) break;
-        float z=tex2Dlod(SceneDepth,float4(uv,0,0)).r;
-        if(z>=.99999) {previous=-1;continue;}
-        float4 ndc=float4(uv.x*2-1,1-uv.y*2,z,1);
-        float w=dot(InverseVP[3],ndc);
-        if(abs(w)<1e-8) {previous=-1;continue;}
-        float3 surface=float3(dot(InverseVP[0],ndc),dot(InverseVP[1],ndc),dot(InverseVP[2],ndc))/w;
-        float gap=length(q)-length(surface);
-        if(i>1 && previous<=0 && gap>0 && gap<RainReflection.w) {
-            float border=saturate(min(min(uv.x,uv.y),min(1-uv.x,1-uv.y))*12);
-            float confidence=border*(1-t)*saturate(1-gap/RainReflection.w);
-            return float4(max(tex2Dlod(NativeScene,float4(uv,0,0)).rgb,0),confidence);
-        }
-        previous=gap;
-    }
-    return 0;
-}
+// Puddle SSR moved to deferred_rain_ssr.hlsl so it runs after deferred_resolve
+// and Sky IBL on the finished lit HDR image (and frees SM3 temps in resolve).

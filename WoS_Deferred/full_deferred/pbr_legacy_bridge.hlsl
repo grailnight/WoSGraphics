@@ -93,14 +93,19 @@ float WoSClassSpecularWorkflow()
 // reflectance is a colour, so there the floor lifts the strongest channel and
 // keeps the hue: the metallic goo writes its tint squared (blue about .05),
 // which a grey floor would bleach.
-float3 WoSPbrCoverage(float3 coverage)
+float3 WoSPbrCoverageFromRow(float3 coverage, float w, float4 row)
 {
-    float w = WoSClassWeight();
-    float lift = w * saturate(WoSClassRow().w);
+    if (w <= 0) return coverage;
+    float lift = w * saturate(row.w);
     float peak = max(coverage.r, max(coverage.g, coverage.b));
     float3 tinted = coverage * (lift / max(peak, 1e-4));
     float3 lifted = WoSClassSpecularWorkflow() > 0 && peak > 1e-4 ? tinted : lift.xxx;
-    return w > 0 ? max(coverage, lifted) : coverage;
+    return max(coverage, lifted);
+}
+float3 WoSPbrCoverage(float3 coverage)
+{
+    float w = WoSClassWeight();
+    return w > 0 ? WoSPbrCoverageFromRow(coverage, w, WoSClassRow()) : coverage;
 }
 
 // Call it from uniform control flow, before any lighting: ddx/ddy of a value
@@ -130,20 +135,19 @@ float4 WoSPbrSurfaceParams()
     return PbrSurface.y > 0 ? PbrSurface : float4(.40, .95, .12, .04);
 }
 
-float WoSPbrRoughness(float power)
+float WoSPbrRoughnessFromRow(float power, float w, float4 row)
 {
     float4 s = WoSPbrSurfaceParams();
     float low = clamp(s.x, .02, 1);
     float high = clamp(s.y, low, 1);
-    float roughness = clamp(sqrt(WoS_GGXAlphaFromLegacyPhong(power) + max(s.z, 0)), low, high);
-    float w = WoSClassWeight();
+    float ggxAlpha = WoS_GGXAlphaFromLegacyPhong(power);
+    float roughness = clamp(sqrt(ggxAlpha + max(s.z, 0)), low, high);
     if (w > 0)
     {
         // The texture's own glossiness (sqrt alpha spans about .14 to .84 over
         // native powers 2048..1) is spread across the class window rather
         // than clamped to it, so wear and masks still vary inside a material.
-        float t = saturate((sqrt(WoS_GGXAlphaFromLegacyPhong(power)) - .14) / .70);
-        float4 row = WoSClassRow();
+        float t = saturate((sqrt(ggxAlpha) - .14) / .70);
         float classLow = clamp(row.x, .02, 1);
         float classRoughness = lerp(classLow, clamp(row.y, classLow, 1), t);
         roughness = lerp(roughness, classRoughness, w);
@@ -153,6 +157,11 @@ float WoSPbrRoughness(float power)
     // above untouched rather than a round trip through two square roots.
     float filtered = sqrt(sqrt(saturate(roughness * roughness * roughness * roughness + WoSSpecularKernel)));
     return WoSSpecularKernel > 0 ? filtered : roughness;
+}
+float WoSPbrRoughness(float power)
+{
+    float w = WoSClassWeight();
+    return WoSPbrRoughnessFromRow(power, w, w > 0 ? WoSClassRow() : 0);
 }
 
 // Legacy assets carry no metalness channel. Metals do carry a strong, often
@@ -190,17 +199,20 @@ float3 WoSPbrLegacyDirect(float3 n, float3 v, float3 l, float3 radiance,
     // separate branch around the call does not fit in the resolve's temps.
     if (nv <= 0 || nl <= 0 || hh <= 1e-12 || max(radiance.r, max(radiance.g, radiance.b)) <= 0) return 0;
     h *= rsqrt(hh);
-    // v2: add unresolved surface variance instead of allowing polished-city lobes.
-    // Preserve texture-dependent variation; the floor is now a setting.
-    float roughness = WoSPbrRoughness(power);
+    // Look up the material class row once per light evaluation instead of 3x
+    // (cuts linear scans over PbrClassTable[14] by 3x without extra persistent temps).
+    float cw = WoSClassWeight();
+    float4 crow = cw > 0 ? WoSClassRow() : 0;
+    float roughness = WoSPbrRoughnessFromRow(power, cw, crow);
     float alpha = roughness * roughness;
     // The previous gain adjusted highlight height. Here it adjusts estimated
     // interface reflectance before both diffuse and specular are evaluated.
     // Coverage weights the entire interface, including its grazing response.
     // The old factor 50 restored nearly white grazing reflection on weak masks.
-    float3 coverage = WoSPbrCoverage(saturate(max(coefficient,0) * max(specularGain,0)));
+    float3 coverage = WoSPbrCoverageFromRow(saturate(max(coefficient,0) * max(specularGain,0)), cw, crow);
     float3 albedo = saturate(rho);
-    float metal = WoSPbrMetallic(coefficient);
+    float metalGuess = WoSPbrMaskMetallic(coefficient);
+    float metal = cw > 0 ? lerp(metalGuess, saturate(crow.z), cw) : metalGuess;
     // A metal's F0 is its own reflectance colour, and legacy albedo is the only
     // colour this frame holds for it. The pull keeps that borrowed tint under
     // control: 0 spends it entirely on a neutral grey of the same luminance.
@@ -218,8 +230,12 @@ float3 WoSPbrLegacyDirect(float3 n, float3 v, float3 l, float3 radiance,
     float3 fl=f0+(f90-f0)*(xl*xl*xl*xl*xl);
     // A conductor transmits nothing, so its diffuse lobe goes with its metalness.
     float3 diffuse=(1-fv)*(1-fl)*(1-metal)*albedo/WOS_BRDF_PI;
+    // Analytic multi-scattering GGX energy compensation (Fdez-Aguera 2019):
+    // restores lost energy on rough metals and dielectrics without a LUT.
+    float ess = saturate(1.0 - roughness * (0.28 + 0.14 * roughness) * (1.0 - 0.5 * nv));
+    float3 energyCompensation = 1.0 + f0 * (1.0 / max(ess, 0.35) - 1.0);
     float3 specular=Filament_D_GGX(alpha,saturate(dot(n,h))) *
-                    Filament_V_SmithGGXCorrelated(alpha,nv,nl) * f;
+                    Filament_V_SmithGGXCorrelated(alpha,nv,nl) * f * energyCompensation;
     // PI bridge preserves old Lambert's scale when specular is zero. It does
     // not establish physical photometric units for the game's light sources.
     return max(radiance,0) * (WOS_BRDF_PI * nl) * (diffuse+specular);

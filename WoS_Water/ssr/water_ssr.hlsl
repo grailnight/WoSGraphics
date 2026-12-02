@@ -166,7 +166,25 @@ float4 main(float2 uv : TEXCOORD0, float2 pixel : VPOS) : COLOR0
     float confidence = 0.0;
     if (hit)
     {
-        reflection = tex2Dlod(SceneHDR, float4(hitUV, 0.0, 0.0)).rgb;
+        // Distance- and roughness-scaled 4-tap rotated filter to suppress
+        // 1-pixel shimmering on distant skyline reflections in rippled water.
+        float blurPx = saturate(Look.w) * saturate(hitT / max(rayLength * 0.35, 1.0)) * 2.5;
+        if (blurPx > 0.25)
+        {
+            float ang = jitter * 6.2831853;
+            float sn, cs; sincos(ang, sn, cs);
+            float2 r0 = float2(cs, sn) * (blurPx * Geometry.xy);
+            float2 r1 = float2(-sn, cs) * (blurPx * Geometry.xy);
+            reflection = 0.25 * (
+                tex2Dlod(SceneHDR, float4(saturate(hitUV + r0), 0.0, 0.0)).rgb +
+                tex2Dlod(SceneHDR, float4(saturate(hitUV - r0), 0.0, 0.0)).rgb +
+                tex2Dlod(SceneHDR, float4(saturate(hitUV + r1), 0.0, 0.0)).rgb +
+                tex2Dlod(SceneHDR, float4(saturate(hitUV - r1), 0.0, 0.0)).rgb);
+        }
+        else
+        {
+            reflection = tex2Dlod(SceneHDR, float4(hitUV, 0.0, 0.0)).rgb;
+        }
         float reach = 1.0 - smoothstep(0.7, 1.0, hitT / rayLength);
         confidence = EdgeFade(hitUV) * reach;
     }

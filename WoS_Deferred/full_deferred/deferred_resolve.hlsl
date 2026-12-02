@@ -369,10 +369,5 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0
     if (Screen.w > 7.5) return float4(visibility.xxx, base.a);
     if (Screen.w > .5) return float4(direct, base.a);
     float3 result=base.rgb * visibility + direct;
-    if(rain.y>.001 && RainReflection.y>0) {
-        float4 reflection=RainSSR(position,n,v);
-        float fresnel=.02+.98*pow(1-saturate(dot(n,v)),5);
-        result=lerp(result,reflection.rgb,saturate(rain.y*fresnel*RainReflection.y*reflection.a)*saturate(rf.a));
-    }
     return float4(result,base.a);
 }

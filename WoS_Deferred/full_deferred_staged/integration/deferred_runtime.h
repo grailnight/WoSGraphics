@@ -97,6 +97,7 @@ static IDirect3DDevice9* owner=nullptr;
 static IDirect3DTexture9 *gbuffer[4]={}, *lightTexture=nullptr, *resolvedTexture=nullptr;
 static IDirect3DSurface9 *surfaces[4]={}, *resolvedSurface=nullptr;
 static IDirect3DPixelShader9* resolveShader=nullptr;
+static IDirect3DPixelShader9* rainSsrShader=nullptr;
 // Ambient occlusion, computed from the G-buffer this pipeline already fills and
 // consumed only by the resolve, where the engine environment term is still a
 // separate quantity from the sun. Half of each axis for the term itself, full
@@ -468,7 +469,7 @@ static void Reset(){
     WosLocalShadow::Reset();
     WosCascadeShadow::Reset();WosVolumetric::Reset();WosRain::Reset();WosCloudLight::Reset();WosCloudSunSync::Reset();WosCloudShadow::Reset();
     if(receiverReset)receiverReset();WosDeferredGpu::Release();WosDeferredShadow::Reset();++verdictEpoch;faulted=false;unsafeDeviceState=false;++frameSerial;receiverGeneration=0;
-    ReleaseTargets();Release(resolveShader);Release(ambientShader);Release(ambientUpsampleShader);Release(ambientTemporalShader);
+    ReleaseTargets();Release(resolveShader);Release(rainSsrShader);Release(ambientShader);Release(ambientUpsampleShader);Release(ambientTemporalShader);
     for(auto&v:variants){Release(v.shader);Release(v.alphaShader);}variants.clear();
     for(auto&entry:shaderCache){auto*p=entry.first;p->Release();}shaderCache.clear();
     owner=nullptr;loadAttempted=false;busy=false;
@@ -503,7 +504,8 @@ static bool Load(IDirect3DDevice9*d){
     // before this pass existed.
     for(auto entry:{std::make_pair("\\deferred_ambient_occlusion.cso",&ambientShader),
                     std::make_pair("\\deferred_ambient_upsample.cso",&ambientUpsampleShader),
-                    std::make_pair("\\deferred_ambient_temporal.cso",&ambientTemporalShader)}){
+                    std::make_pair("\\deferred_ambient_temporal.cso",&ambientTemporalShader),
+                    std::make_pair("\\deferred_rain_ssr.cso",&rainSsrShader)}){
         auto code=WosIndirectMaterials::Read(Directory()+entry.first);
         if(code.empty()||!MaterialReloadDetail::Tokens(code)||
            FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(code.data()),entry.second)))Release(*entry.second);
@@ -806,6 +808,22 @@ static bool Flush(IDirect3DDevice9*d){
         check(TrackedSetPixelShader(d,resolveShader));
         if(ok){WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionResolve);ok=WosIndirect::Quad(d,width,height);}
         if(ok){WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionResolve);ok=WosSkyIBL::Render(d,camera.scene,debugView,[&](){return WosIndirect::Quad(d,width,height);},TrackedSetPixelShader);}
+        // Post-resolve rain puddle SSR: snapshot the finished lit HDR (deferred + Sky IBL)
+        // into sceneColor so sceneTexture reflects lit buildings, lamps, and open sky.
+        if(ok&&rainEnabled&&rainReflections>0.f&&rainSsrShader&&forwardValid&&debugView==0){
+            WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionResolve);
+            check(d->SetTexture(0,nullptr));check(d->SetTexture(6,nullptr));
+            check(d->StretchRect(resolvedSurface,nullptr,sceneColor,nullptr,D3DTEXF_NONE));
+            check(d->SetTexture(0,sceneTexture));
+            check(d->SetSamplerState(0,D3DSAMP_MINFILTER,D3DTEXF_LINEAR));
+            check(d->SetSamplerState(0,D3DSAMP_MAGFILTER,D3DTEXF_LINEAR));
+            check(d->SetRenderState(D3DRS_COLORWRITEENABLE,7));
+            check(TrackedSetPixelShader(d,rainSsrShader));
+            if(ok)ok=WosIndirect::Quad(d,width,height);
+            check(d->SetRenderState(D3DRS_COLORWRITEENABLE,15));
+            check(d->SetSamplerState(0,D3DSAMP_MINFILTER,D3DTEXF_POINT));
+            check(d->SetSamplerState(0,D3DSAMP_MAGFILTER,D3DTEXF_POINT));
+        }
         for(unsigned i=0;i<10;++i)check(d->SetTexture(i,nullptr));
         // Restore the native target before committing the completed result.
         bool restored=state.Restore();if(!restored)unsafeDeviceState=true;ok=restored&&ok;
@@ -822,15 +840,29 @@ static bool BeginBatch(IDirect3DDevice9*d,IDirect3DSurface9*color,IDirect3DSurfa
     if(!Targets(d,w,h))return false;
     IDirect3DTexture9*nativeTexture=nullptr;
     if(FAILED(color->GetContainer(IID_IDirect3DTexture9,reinterpret_cast<void**>(&nativeTexture))))return false;
-    WosIndirect::State state(d);bool ok=state.valid,restored=true;busy=true;
+    // Lightweight target-only save/restore for clearing RT1 (surfaces[1]):
+    // avoids creating/applying a full D3DSBT_ALL state block on every batch
+    // and keeps WosDeferredShadow's eligibility cache intact.
+    IDirect3DSurface9*prevRt[4]={},*prevDs=nullptr;D3DVIEWPORT9 prevVp={};DWORD prevScissor=0;
+    bool ok=SUCCEEDED(d->GetViewport(&prevVp))&&SUCCEEDED(d->GetRenderState(D3DRS_SCISSORTESTENABLE,&prevScissor));
+    for(unsigned i=0;i<4&&ok;++i){HRESULT hr=d->GetRenderTarget(i,&prevRt[i]);if(FAILED(hr)&&hr!=D3DERR_NOTFOUND)ok=false;}
+    if(ok){HRESULT hr=d->GetDepthStencilSurface(&prevDs);if(FAILED(hr)&&hr!=D3DERR_NOTFOUND)ok=false;}
+    bool restored=true;busy=true;
     if(ok){
         ok=SUCCEEDED(d->SetDepthStencilSurface(nullptr));
-        for(unsigned i=1;i<state.slots;++i)ok=SUCCEEDED(d->SetRenderTarget(i,nullptr))&&ok;
+        for(unsigned i=1;i<4;++i)ok=SUCCEEDED(d->SetRenderTarget(i,nullptr))&&ok;
         ok=SUCCEEDED(d->SetRenderTarget(0,surfaces[1]))&&ok;
+        if(prevScissor)ok=SUCCEEDED(d->SetRenderState(D3DRS_SCISSORTESTENABLE,FALSE))&&ok;
         D3DVIEWPORT9 vp={0,0,w,h,0,1};ok=SUCCEEDED(d->SetViewport(&vp))&&ok;
         if(ok)ok=SUCCEEDED(d->Clear(0,nullptr,D3DCLEAR_TARGET,0,1,0));
-        restored=state.Restore();ok=restored&&ok;
+        restored=SUCCEEDED(d->SetDepthStencilSurface(nullptr));
+        for(unsigned i=0;i<4;++i)restored=SUCCEEDED(d->SetRenderTarget(i,prevRt[i]))&&restored;
+        restored=SUCCEEDED(d->SetDepthStencilSurface(prevDs))&&restored;
+        if(prevScissor)restored=SUCCEEDED(d->SetRenderState(D3DRS_SCISSORTESTENABLE,prevScissor))&&restored;
+        restored=SUCCEEDED(d->SetViewport(&prevVp))&&restored;
+        ok=restored&&ok;
     }
+    for(auto*&s:prevRt)Release(s);Release(prevDs);
     busy=false;
     if(!ok){nativeTexture->Release();++failures;if(!restored){unsafeDeviceState=true;Fault("Primary coverage-clear restore failed; disabled until reset");}else status="Primary coverage clear failed before geometry";return false;}
     color->AddRef();depth->AddRef();texture->AddRef();

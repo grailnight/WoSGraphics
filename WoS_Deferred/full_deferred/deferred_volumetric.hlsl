@@ -36,7 +36,9 @@ float4 Fog : register(c32); // extinction, start distance, maximum distance
 
 float Hash(float2 uv)
 {
-    float2 pixel = uv / March.zw;
+    // Temporal interleaved gradient noise: Fog.w cycles 0..63 per frame so
+    // TAA/DLAA averages out step banding instead of showing static grain.
+    float2 pixel = uv / March.zw + Fog.w * 5.588238;
     return frac(52.9829189 * frac(0.06711056 * pixel.x + 0.00583715 * pixel.y));
 }
 // One tap per step. A point in air has no normal, so the normal offset the

@@ -44,8 +44,12 @@ static void SaveCapture(){
  if(f){std::fprintf(f,"{\"revision\":18,\"receiver_grid\":\"%s\",\"native_rsm_used\":%s,\"settings\":{\"debug_view\":%d,\"bounce\":%.3f,\"ambient\":%.3f,\"radius\":%.2f,\"max_distance\":%.2f},",captureNativeRsm?"quarter_vpos_4x4_v1":"legacy_uv_floor",captureNativeRsm?"true":"false",int(captureSettings[0]),captureSettings[1],captureSettings[2],captureSettings[3],captureSettings[4]);SaveTexture(owner,captureSource,pendingCapture+"\\indirect_source.raw",f,"source");std::fputs(",",f);SaveTexture(owner,gather,pendingCapture+"\\indirect_gather.raw",f,"gather");std::fputs(",",f);SaveTexture(owner,composite,pendingCapture+"\\indirect_composite.raw",f,"composite");std::fputs(",",f);if(captureAdapt)SaveTexture(owner,captureAdapt,pendingCapture+"\\indirect_adaptation.raw",f,"adaptation");else std::fputs("\"adaptation\":null",f);std::fputs(",",f);SaveTexture(owner,captureDepth,pendingCapture+"\\indirect_depth.raw",f,"depth");std::fputs(",",f);SaveTexture(owner,captureNormal,pendingCapture+"\\indirect_normal.raw",f,"normal");std::fputs(",",f);SaveTexture(owner,captureRho,pendingCapture+"\\indirect_rho.raw",f,"rho");std::fprintf(f,",\"camera\":{\"scene\":%u,\"coordinate_space\":\"camera_relative_world_axes\",\"position\":[0,0,0],\"world_origin\":[%.17g,%.17g,%.17g],\"inverse_vp\":[",captureCamera.scene,captureCamera.worldOrigin[0],captureCamera.worldOrigin[1],captureCamera.worldOrigin[2]);for(unsigned i=0;i<16;++i)std::fprintf(f,"%s%.9g",i?",":"",captureCamera.relativeInverse[i]);std::fprintf(f,"]},\"native_rsm_inputs\":{\"host_frame\":%llu,\"maps\":[",captureNativeRsmInputs.frame);for(unsigned i=0;i<2;++i)std::fprintf(f,"%s{\"slot\":%u,\"eligible\":%s,\"normal_generation\":%llu,\"flux_generation\":%llu}",i?",":"",i,captureNativeRsmInputs.eligible[i]?"true":"false",captureNativeRsmInputs.normalGeneration[i],captureNativeRsmInputs.fluxGeneration[i]);std::fputs("]}}\n",f);std::fclose(f);}
  ReleaseCapture();
 }
+static IDirect3DStateBlock9*cachedStateBlock=nullptr;
+static IDirect3DDevice9*cachedStateOwner=nullptr;
+static void ReleaseCachedStateBlock(){if(cachedStateBlock){cachedStateBlock->Release();cachedStateBlock=nullptr;}cachedStateOwner=nullptr;}
 static void Release(){
  ReleaseCapture();
+ ReleaseCachedStateBlock();
  if(gatherRT)gatherRT->Release();if(compositeRT)compositeRT->Release();if(gather)gather->Release();if(composite)composite->Release();if(gatherPS)gatherPS->Release();if(compositePS)compositePS->Release();if(depthCopyPS)depthCopyPS->Release();
  gatherRT=compositeRT=nullptr;gather=composite=nullptr;gatherPS=compositePS=depthCopyPS=nullptr;owner=nullptr;width=height=gw=gh=0;
 }
@@ -59,9 +63,13 @@ static bool Create(IDirect3DDevice9*d,UINT w,UINT h){
  owner=d;return true;
 }
 struct State {
- IDirect3DDevice9*d;IDirect3DStateBlock9*block=nullptr;IDirect3DSurface9*rt[4]={},*ds=nullptr;IDirect3DPixelShader9*ps=nullptr;D3DVIEWPORT9 vp={};unsigned slots=0;bool valid=false;
+ IDirect3DDevice9*d;IDirect3DStateBlock9*block=nullptr;bool ownsBlock=false;IDirect3DSurface9*rt[4]={},*ds=nullptr;IDirect3DPixelShader9*ps=nullptr;D3DVIEWPORT9 vp={};unsigned slots=0;bool valid=false;
  explicit State(IDirect3DDevice9*device):d(device){
-  D3DCAPS9 caps={};if(FAILED(d->GetDeviceCaps(&caps))||FAILED(d->GetViewport(&vp))||FAILED(d->CreateStateBlock(D3DSBT_ALL,&block))||FAILED(block->Capture()))return;
+  D3DCAPS9 caps={};if(FAILED(d->GetDeviceCaps(&caps))||FAILED(d->GetViewport(&vp)))return;
+  if(cachedStateBlock&&cachedStateOwner==d){block=cachedStateBlock;cachedStateBlock=nullptr;}
+  else{ReleaseCachedStateBlock();if(FAILED(d->CreateStateBlock(D3DSBT_ALL,&block)))return;cachedStateOwner=d;}
+  ownsBlock=true;
+  if(FAILED(block->Capture()))return;
   slots=(std::min)(caps.NumSimultaneousRTs,DWORD(4));
   for(unsigned i=0;i<slots;++i){HRESULT h=d->GetRenderTarget(i,&rt[i]);if(FAILED(h)&&h!=D3DERR_NOTFOUND)return;}
   HRESULT h=d->GetDepthStencilSurface(&ds);if(FAILED(h)&&h!=D3DERR_NOTFOUND)return;
@@ -72,7 +80,7 @@ struct State {
   for(unsigned i=0;i<slots;++i)ok=SUCCEEDED(d->SetRenderTarget(i,rt[i]))&&ok;
   ok=SUCCEEDED(d->SetDepthStencilSurface(ds))&&ok;ok=SUCCEEDED(block->Apply())&&ok;ok=SUCCEEDED(g_original_set_pixel_shader(d,ps))&&ok;ok=SUCCEEDED(d->SetViewport(&vp))&&ok;valid=false;return ok;
  }
- ~State(){if(valid)Restore();for(auto*r:rt)if(r)r->Release();if(ds)ds->Release();if(ps)ps->Release();if(block)block->Release();}
+ ~State(){if(valid)Restore();for(auto*r:rt)if(r)r->Release();if(ds)ds->Release();if(ps)ps->Release();if(block){if(ownsBlock&&!cachedStateBlock&&cachedStateOwner==d){cachedStateBlock=block;}else block->Release();}}
 };
 static bool Quad(IDirect3DDevice9*d,unsigned w,unsigned h){
  struct V{float x,y,z,rhw,u,v;};const V q[]={{-.5f,-.5f,0,1,0,0},{float(w)-.5f,-.5f,0,1,1,0},{-.5f,float(h)-.5f,0,1,0,1},{float(w)-.5f,float(h)-.5f,0,1,1,1}};

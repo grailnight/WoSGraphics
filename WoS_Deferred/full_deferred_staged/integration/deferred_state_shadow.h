@@ -47,6 +47,8 @@ static D3DVIEWPORT9 viewport={};
 static bool viewportKnown=false;
 static IDirect3DPixelShader9* shader=nullptr;
 static bool shaderKnown=false;
+static IDirect3DVertexShader9* vertexShader=nullptr;
+static bool vertexShaderKnown=false;
 static unsigned hits=0,fills=0,lastHits=0,lastFills=0;
 static unsigned verifications=0,mismatches=0,invalidations=0,checks=0,resets=0,resetFailures=0;
 // The mismatch that disabled the shadow, in words, for the status file.
@@ -67,7 +69,7 @@ static void ReleaseHeld(){if(depthTexture){depthTexture->Release();depthTexture=
 static void Invalidate(){
     std::memset(stateKnown,0,sizeof(stateKnown));
     for(auto&k:targetKnown)k=false;targetDescOk=false;
-    depthKnown=false;depthDescOk=false;viewportKnown=false;shaderKnown=false;
+    depthKnown=false;depthDescOk=false;viewportKnown=false;shaderKnown=false;vertexShaderKnown=false;
     ReleaseHeld();++invalidations;
 }
 static void Reset(){Invalidate();recording=false;}
@@ -116,6 +118,10 @@ static void OnSetViewport(const D3DVIEWPORT9*value){
 static void OnSetPixelShader(IDirect3DPixelShader9*value){
     if(!Tracking())return;
     shader=value;shaderKnown=true;
+}
+static void OnSetVertexShader(IDirect3DVertexShader9*value){
+    if(!Tracking())return;
+    vertexShader=value;vertexShaderKnown=true;
 }
 static void OnBeginStateBlock(){recording=true;}
 static void OnEndStateBlock(){recording=false;Invalidate();}
@@ -215,6 +221,10 @@ static bool Verify(IDirect3DDevice9*d){
         IDirect3DPixelShader9*p=nullptr;if(SUCCEEDED(d->GetPixelShader(&p))){ok=p==shader;if(p)p->Release();
             if(!ok)std::snprintf(mismatchWhat,sizeof(mismatchWhat),"pixel shader: shadow %p, device %p (after %u resets)",(void*)shader,(void*)p,resets);}
     }
+    if(ok&&vertexShaderKnown){
+        IDirect3DVertexShader9*v=nullptr;if(SUCCEEDED(d->GetVertexShader(&v))){ok=v==vertexShader;if(v)v->Release();
+            if(!ok)std::snprintf(mismatchWhat,sizeof(mismatchWhat),"vertex shader: shadow %p, device %p (after %u resets)",(void*)vertexShader,(void*)v,resets);}
+    }
     if(!ok){++mismatches;Disable("Eligibility cache disabled: shadow state mismatch");}
     return ok;
 }
@@ -257,6 +267,10 @@ static bool SameKey(const VerdictKey&a,const VerdictKey&b){return std::memcmp(&a
 static bool PeekPixelShader(IDirect3DPixelShader9*&out){
     out=nullptr;if(!enabled||!shaderKnown)return false;
     out=shader;++hits;return true;
+}
+static bool PeekVertexShader(IDirect3DVertexShader9*&out){
+    out=nullptr;if(!enabled||!vertexShaderKnown)return false;
+    out=vertexShader;++hits;return true;
 }
 static bool PeekBindings(IDirect3DSurface9*(&rt)[4],IDirect3DSurface9*&ds,IDirect3DPixelShader9*&ps){
     if(!enabled||!depthKnown||!shaderKnown)return false;

@@ -2723,7 +2723,7 @@ static HRESULT STDMETHODCALLTYPE HookSetPixelShader(IDirect3DDevice9 *device, ID
     return result;
 }
 
-static HRESULT STDMETHODCALLTYPE HookSetVertexShader(IDirect3DDevice9*d,IDirect3DVertexShader9*p){WosHookProfile::Setter prof;const HRESULT hr=g_original_set_vertex_shader(d,p);prof.Native();if(SUCCEEDED(hr))WosNativeRSM::RegisterVS(d,p);return hr;}
+static HRESULT STDMETHODCALLTYPE HookSetVertexShader(IDirect3DDevice9*d,IDirect3DVertexShader9*p){WosHookProfile::Setter prof;const HRESULT hr=g_original_set_vertex_shader(d,p);prof.Native();if(SUCCEEDED(hr)){WosNativeRSM::RegisterVS(d,p);WosDeferredShadow::OnSetVertexShader(p);}return hr;}
 static HRESULT STDMETHODCALLTYPE HookSetTexture(IDirect3DDevice9*d,DWORD stage,IDirect3DBaseTexture9*t){WosHookProfile::Setter prof;t=WosNightReflection::Substitute(d,t);const HRESULT hr=g_original_set_texture(d,stage,t);prof.Native();if(SUCCEEDED(hr))WosNativeRSM::RegisterTexture(d,t);return hr;}
 #include "../../../WoS_Water/native_water.h"
 static HRESULT STDMETHODCALLTYPE HookCreatePixelShader(IDirect3DDevice9*d,const DWORD*bytes,IDirect3DPixelShader9**out){
