@@ -8,6 +8,7 @@
 !/.gitattributes
 !/.gitmodules
 !/README.md
+!/IMPROVEMENT_PLAN.md
 !/WoS_Deferred/
 !/WoS_Water/
 !/WoS_VolumetricClouds/
