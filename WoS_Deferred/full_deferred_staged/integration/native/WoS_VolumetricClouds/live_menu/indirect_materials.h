@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 #include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/native/WoS_VolumetricClouds/live_menu/indirect_guard_builder.h"
+#include "../../../deferred_state_shadow.h"
 
 // Partial native material capture. Replacement shaders preserve the original
 // oC0 instruction stream and append world-normal / native diffuse-rho outputs.
@@ -258,13 +259,13 @@ static bool Get(IDirect3DTexture9* depth, uint32_t scene, IDirect3DTexture9*& no
 static bool OverwriteBlend(IDirect3DDevice9* d, DWORD enabled) {
     if (!enabled) return true;
     DWORD src=0,dst=0,op=0,separate=0;
-    if (FAILED(d->GetRenderState(D3DRS_SRCBLEND,&src)) || src!=D3DBLEND_ONE ||
-        FAILED(d->GetRenderState(D3DRS_DESTBLEND,&dst)) || dst!=D3DBLEND_ZERO ||
-        FAILED(d->GetRenderState(D3DRS_BLENDOP,&op)) || op!=D3DBLENDOP_ADD ||
-        FAILED(d->GetRenderState(D3DRS_SEPARATEALPHABLENDENABLE,&separate))) return false;
-    return !separate || (SUCCEEDED(d->GetRenderState(D3DRS_SRCBLENDALPHA,&src)) && src==D3DBLEND_ONE &&
-        SUCCEEDED(d->GetRenderState(D3DRS_DESTBLENDALPHA,&dst)) && dst==D3DBLEND_ZERO &&
-        SUCCEEDED(d->GetRenderState(D3DRS_BLENDOPALPHA,&op)) && op==D3DBLENDOP_ADD);
+    if (!WosDeferredShadow::RenderState(d,D3DRS_SRCBLEND,src) || src!=D3DBLEND_ONE ||
+        !WosDeferredShadow::RenderState(d,D3DRS_DESTBLEND,dst) || dst!=D3DBLEND_ZERO ||
+        !WosDeferredShadow::RenderState(d,D3DRS_BLENDOP,op) || op!=D3DBLENDOP_ADD ||
+        !WosDeferredShadow::RenderState(d,D3DRS_SEPARATEALPHABLENDENABLE,separate)) return false;
+    return !separate || (WosDeferredShadow::RenderState(d,D3DRS_SRCBLENDALPHA,src) && src==D3DBLEND_ONE &&
+        WosDeferredShadow::RenderState(d,D3DRS_DESTBLENDALPHA,dst) && dst==D3DBLEND_ZERO &&
+        WosDeferredShadow::RenderState(d,D3DRS_BLENDOPALPHA,op) && op==D3DBLENDOP_ADD);
 }
 struct DrawScope {
     IDirect3DDevice9* device = nullptr;
@@ -280,18 +281,18 @@ struct DrawScope {
         uint32_t scene = WosIndirectCamera::CurrentScene();
         if (!scene || invalidated) return;
         DWORD blend = 0, zwrite = 0, ztest = 0, srgb = 0, colorWrite = 0;
-        if (FAILED(d->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite)) || !zwrite ||
-            FAILED(d->GetRenderState(D3DRS_ZENABLE, &ztest)) || !ztest) return;
-        if (FAILED(d->GetRenderTarget(0, &color)) || !color ||
-            FAILED(d->GetDepthStencilSurface(&depth)) || !depth) return;
+        if (!WosDeferredShadow::RenderState(d, D3DRS_ZWRITEENABLE, zwrite) || !zwrite ||
+            !WosDeferredShadow::RenderState(d, D3DRS_ZENABLE, ztest) || !ztest) return;
+        if (!WosDeferredShadow::RenderTarget(d, 0, color) || !color ||
+            !WosDeferredShadow::DepthStencil(d, depth) || !depth) return;
         D3DSURFACE_DESC desc = {}, depthDesc = {};
         D3DVIEWPORT9 viewport = {};
-        if (FAILED(color->GetDesc(&desc)) || desc.Format != D3DFMT_A16B16G16R16F ||
+        if (!WosDeferredShadow::TargetDesc(color, desc) || desc.Format != D3DFMT_A16B16G16R16F ||
             desc.MultiSampleType != D3DMULTISAMPLE_NONE || desc.Width < 640 || desc.Width > 4096 || desc.Height > 4096 ||
-            FAILED(depth->GetDesc(&depthDesc)) || depthDesc.Format != D3DFORMAT(MAKEFOURCC('I','N','T','Z')) ||
+            !WosDeferredShadow::DepthDesc(depth, depthDesc) || depthDesc.Format != D3DFORMAT(MAKEFOURCC('I','N','T','Z')) ||
             depthDesc.MultiSampleType != D3DMULTISAMPLE_NONE || depthDesc.Width != desc.Width || depthDesc.Height != desc.Height) return;
         IDirect3DTexture9* container = nullptr;
-        if (FAILED(depth->GetContainer(IID_IDirect3DTexture9, reinterpret_cast<void**>(&container))) || !container) return;
+        if (!WosDeferredShadow::DepthContainer(depth, container) || !container) return;
         HRESULT hr = container->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&identity));
         container->Release();
         if (FAILED(hr) || !identity) return;
@@ -304,11 +305,11 @@ struct DrawScope {
                 status = reason;
             }
         };
-        if (FAILED(d->GetViewport(&viewport)) || viewport.X || viewport.Y || viewport.Width != desc.Width ||
+        if (!WosDeferredShadow::Viewport(d, viewport) || viewport.X || viewport.Y || viewport.Width != desc.Width ||
             viewport.Height != desc.Height || viewport.MinZ != 0 || viewport.MaxZ != 1 ||
-            FAILED(d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend)) ||
-            FAILED(d->GetRenderState(D3DRS_SRGBWRITEENABLE, &srgb)) || srgb ||
-            FAILED(d->GetRenderState(D3DRS_COLORWRITEENABLE, &colorWrite))) {
+            !WosDeferredShadow::RenderState(d, D3DRS_ALPHABLENDENABLE, blend) ||
+            !WosDeferredShadow::RenderState(d, D3DRS_SRGBWRITEENABLE, srgb) || srgb ||
+            !WosDeferredShadow::RenderState(d, D3DRS_COLORWRITEENABLE, colorWrite)) {
             bypass("Native indirect materials skipped: incompatible depth-writing state");
             return;
         }
@@ -340,8 +341,8 @@ struct DrawScope {
             if (!sceneColor) return; // No prior material coverage to invalidate.
             DWORD stencil=0,depthFunction=0;
             if (!allowReplay ||
-                FAILED(d->GetRenderState(D3DRS_STENCILENABLE,&stencil)) || stencil ||
-                FAILED(d->GetRenderState(D3DRS_ZFUNC,&depthFunction)) ||
+                !WosDeferredShadow::RenderState(d,D3DRS_STENCILENABLE,stencil) || stencil ||
+                !WosDeferredShadow::RenderState(d,D3DRS_ZFUNC,depthFunction) ||
                 (depthFunction!=D3DCMP_LESSEQUAL && depthFunction!=D3DCMP_EQUAL &&
                  depthFunction!=D3DCMP_GREATEREQUAL && depthFunction!=D3DCMP_ALWAYS)) {
                 bypass("Native indirect materials skipped: unsafe blended depth writer");
@@ -361,8 +362,8 @@ struct DrawScope {
         // supported visible color draw. Depth-only early scenes cannot start it.
         if (!sceneColor && (!variant->supported || colorWrite != 15)) return;
         if (!Start(d, color, depth, identity, scene, desc, viewport)) return;
-        if (FAILED(d->GetRenderState(D3DRS_COLORWRITEENABLE1, &write1)) ||
-            FAILED(d->GetRenderState(D3DRS_COLORWRITEENABLE2, &write2))) {
+        if (!WosDeferredShadow::RenderState(d, D3DRS_COLORWRITEENABLE1, write1) ||
+            !WosDeferredShadow::RenderState(d, D3DRS_COLORWRITEENABLE2, write2)) {
             bypass("Native indirect materials skipped: write mask query failed");
             return;
         }

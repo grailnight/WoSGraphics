@@ -181,42 +181,52 @@ inline bool Read(IDirect3DDevice9* device,const Binding& binding,const double or
 // sets, and a NaN pattern can never match because none is ever stored. The
 // finite check therefore runs only for a set that is not already known.
 class Registry {
-    using Key=std::array<uint32_t,RowFloats>;
-    struct KeyHash {
-        size_t operator()(const Key& key) const {
-            uint64_t h=0x9e3779b97f4a7c15ull;
-            for(size_t i=0;i<RowFloats;i+=2){
-                uint64_t word=uint64_t(key[i])|(uint64_t(key[i+1])<<32);
-                h^=word;h*=0xff51afd7ed558ccdull;h^=h>>33;
-            }
-            return size_t(h);
+    static constexpr unsigned kBuckets = 2048;
+    static_assert((kBuckets & (kBuckets - 1u)) == 0 && kBuckets >= MaxSets * 2, "Open-addressing table must be a power of two at <=50% load");
+    static uint64_t HashBytes(const float* data) {
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        for (size_t i = 0; i < RowFloats; i += 2) {
+            uint64_t word = 0;
+            std::memcpy(&word, data + i, sizeof(word));
+            h ^= word; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
         }
-    };
-    std::unordered_map<Key,uint16_t,KeyHash> lookup;
+        return h;
+    }
+    uint16_t table[kBuckets]{};
+    uint64_t hashes[MaxSets]{};
     std::vector<float> rows;
     // Consecutive draws usually share one light set; remember the last hit.
-    Key lastKey{};uint16_t lastId=0;bool hasLast=false;
+    uint16_t lastId = 0;
+    bool hasLast = false;
 public:
-    Registry() : rows(RowFloats,0) { lookup.reserve(MaxSets); }
+    Registry() { rows.reserve(size_t(MaxSets) * RowFloats); rows.assign(RowFloats, 0.0f); }
     // Row zero is permanently reserved for uncovered/invalid G-buffer pixels.
-    void Clear() { lookup.clear();rows.resize(RowFloats);std::fill(rows.begin(),rows.end(),0.0f);hasLast=false;lastId=0; }
-    unsigned Size() const { return unsigned(rows.size()/RowFloats); }
+    void Clear() { std::memset(table, 0, sizeof(table)); rows.resize(RowFloats); std::fill(rows.begin(), rows.end(), 0.0f); hasLast = false; lastId = 0; }
+    unsigned Size() const { return unsigned(rows.size() / RowFloats); }
     const std::vector<float>& Rows() const { return rows; }
-    bool Intern(const LightSet& set,uint16_t& id) {
-        id=0;Key key{};std::memcpy(key.data(),set.texels.data(),sizeof(float)*RowFloats);
-        if(hasLast&&key==lastKey){id=lastId;return true;}
-        const auto existing=lookup.find(key);
-        if(existing!=lookup.end()){lastKey=key;lastId=existing->second;hasLast=true;id=lastId;return true;}
-        for(float value:set.texels)if(!WosFinite(value))return false;
-        if(Size()>=MaxSets)return false;
-        const uint16_t next=uint16_t(Size());
-        // Allocate the map entry first; roll it back if vector allocation fails.
-        try {
-            auto inserted=lookup.emplace(key,next);
-            try { rows.insert(rows.end(),set.texels.begin(),set.texels.end()); }
-            catch(...) { lookup.erase(inserted.first);return false; }
-        } catch(...) { return false; }
-        lastKey=key;lastId=next;hasLast=true;id=next;return true;
+    bool Intern(const LightSet& set, uint16_t& id) {
+        id = 0;
+        const float* src = set.texels.data();
+        constexpr size_t kRowBytes = sizeof(float) * RowFloats;
+        if (hasLast && std::memcmp(rows.data() + size_t(lastId) * RowFloats, src, kRowBytes) == 0) {
+            id = lastId; return true;
+        }
+        const uint64_t h = HashBytes(src);
+        unsigned slot = unsigned(h) & (kBuckets - 1u);
+        while (uint16_t idx = table[slot]) {
+            if (hashes[idx] == h && std::memcmp(rows.data() + size_t(idx) * RowFloats, src, kRowBytes) == 0) {
+                lastId = idx; hasLast = true; id = idx; return true;
+            }
+            slot = (slot + 1u) & (kBuckets - 1u);
+        }
+        for (float value : set.texels) if (!WosFinite(value)) return false;
+        if (Size() >= MaxSets) return false;
+        const uint16_t next = uint16_t(Size());
+        try { rows.insert(rows.end(), set.texels.begin(), set.texels.end()); }
+        catch (...) { return false; }
+        hashes[next] = h;
+        table[slot] = next;
+        lastId = next; hasLast = true; id = next; return true;
     }
 };
 }

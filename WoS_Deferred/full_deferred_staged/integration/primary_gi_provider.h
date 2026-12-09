@@ -2,7 +2,7 @@
 // Include after deferred_runtime.h and native_indirect.h. Keep one cumulative
 // receiver map across primary batches; the legacy material map has holes where
 // its DrawScope is skipped and must never be used for a primary-owned scene.
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/primary/gi_adapter.h"
+#include "WoS_Deferred/full_deferred_staged/integration/primary/gi_adapter.h"
 namespace WosPrimaryGIProvider {
 static WosPrimaryGI::Adapter adapter;
 static IDirect3DPixelShader9* conversion=nullptr;

@@ -21,6 +21,7 @@
 !/WoS_Deferred/chimney_smoke/
 !/WoS_Deferred/cloud_lowres/
 !/WoS_Deferred/day_cycle/
+!/WoS_Deferred/dlss/
 !/WoS_Deferred/dlss_native/
 !/WoS_Deferred/night_lamps/
 !/WoS_Deferred/night_reflection/
@@ -36,6 +37,9 @@
 !/WoS_Deferred/full_deferred/third_party/
 !/WoS_Deferred/smaa_native/third_party/
 !/WoS_Deferred/cloud_lowres/test/
+!/WoS_Deferred/sky_ibl/package/
+/WoS_Deferred/sky_ibl/package/*
+!/WoS_Deferred/sky_ibl/package/sky_ibl.hlsl
 
 # full_deferred_staged holds hundreds of research scripts; keep the build only.
 /WoS_Deferred/full_deferred_staged/*
@@ -63,16 +67,25 @@
 /WoS_Water/*/
 !/WoS_Water/ssr/
 
-# 4. imgui (MIT): a submodule of github.com/ocornut/imgui at the commit the
-#    renderer builds against (see .gitmodules).
+# 4. Volumetric clouds / sky / post-process shaders, live menu preset, and
+#    imgui (MIT) submodule of github.com/ocornut/imgui.
 /WoS_VolumetricClouds/*
+!/WoS_VolumetricClouds/clouds_menu.ini
+!/WoS_VolumetricClouds/native/
+/WoS_VolumetricClouds/native/*/
+!/WoS_VolumetricClouds/sky_profiles/
+/WoS_VolumetricClouds/sky_profiles/*
+!/WoS_VolumetricClouds/sky_profiles/profiles.json
+!/WoS_VolumetricClouds/sky_profiles/sky_profile_colors.hlsli
+!/WoS_VolumetricClouds/sky_profiles/build_profiles.py
 !/WoS_VolumetricClouds/tools/
 /WoS_VolumetricClouds/tools/*
 !/WoS_VolumetricClouds/tools/imgui/
 
-# 5. DLAA: x64 host and the shared IPC header (no NVIDIA SDK files).
+# 5. DLAA / Vulkan Compute sidecar: x64 host, shaders and shared IPC header (no NVIDIA SDK files).
 /WoS_DLSS/*/
 !/WoS_DLSS/host/
+!/WoS_DLSS/shaders/
 !/WoS_DLSS/shared/
 /WoS_DLSS/host/*/
 
@@ -82,6 +95,8 @@
 /WoS_Deferred/full_deferred_staged/integration/native/WoS_Deferred/rsm_flux_mrt_staged/shader_assets.h
 extracted/
 *.cso
+*.spv
+*.pcps
 *.asm
 *.obj
 *.exe

@@ -33,15 +33,16 @@
 
 namespace WosNightLamps {
 
+static constexpr unsigned kMaxLamps = 14;  // LightSets rows 2..29 hold 14 point lights
 static int mode = 1;                       // 0 off, 1 at night, 2 always (testing)
-static int maxLights = 6;                  // per light set, after the native ones
+static int maxLights = 14;                 // per light set, after the native ones
 static float intensity = 4.0f;
 static float color[3] = { 1.0f, 0.58f, 0.26f };   // sodium orange, like the native NYC lamp lights
-static float rangeTall = 18.0f, rangeShort = 9.0f;  // cobra heads at 10 m, double/park heads at 4 m
-static float maxDistance = 90.0f, keepSeconds = 60.0f;
+static float rangeTall = 22.0f, rangeShort = 11.0f;  // cobra heads at 10 m, double/park heads at 4 m
+static float maxDistance = 150.0f, keepSeconds = 60.0f;
 // Lamp shafts (deferred_volumetric.h) are tuned for the native lamps (range 10);
 // six of ours at range 18 fogged whole streets orange, so they glow less.
-static float shaftScale = 0.3f;
+static float shaftScale = 0.12f;
 static std::string directory;
 
 static const char* status = "Night lamps waiting for lamps";
@@ -53,8 +54,8 @@ static void (*prevObserver)(IDirect3DDevice9*, int, const float*, const float*) 
 
 struct Lamp { double p[3]; int kind; double seen; };
 static std::vector<Lamp> lamps;
-struct Pick { double p[3]; float invRange; float rgb[3]; };
-static Pick picks[8];
+struct Pick { double p[3]; float invRange; float rgb[3]; int kind; };
+static Pick picks[kMaxLamps];
 static unsigned pickCount = 0;
 static double origin[3] = {};
 static bool originValid = false;
@@ -129,6 +130,47 @@ static float ClockNight(unsigned secondsOfDay) {
 }
 
 // Once per frame (EndScene): night factor, forgetting, selection for the next frame.
+struct ExternalLamp { float x, y, z, range, r, g, b; uint32_t kind; };
+static_assert(sizeof(ExternalLamp) == 32, "ExternalLamp layout");
+
+static void UpdateExternal(bool clockRunning, unsigned secondsOfDay, bool skyNight, const ExternalLamp* list, unsigned count) {
+    night = clockRunning ? ClockNight(secondsOfDay) : 0.0f;
+    if (skyNight) night = 1.0f;
+    pickCount = 0;
+    if (!Active()) { status = mode == 0 ? "Night lamps off" : "Night lamps waiting for night"; return; }
+    if (!originValid) { status = "Night lamps waiting for the camera"; return; }
+    if (!list || !count) { status = "SA night lights: none loaded"; return; }
+    struct Ranked { double d2; const ExternalLamp* lamp; };
+    Ranked best[kMaxLamps]; unsigned n = 0;
+    const unsigned want = unsigned((std::min)((std::max)(maxLights, 0), int(kMaxLamps)));
+    const double maxD2 = double(maxDistance) * maxDistance;
+    for (unsigned i = 0; i < count; ++i) {
+        const ExternalLamp& l = list[i];
+        const double dx = double(l.x) - origin[0], dy = double(l.y) - origin[1], dz = double(l.z) - origin[2];
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > maxD2) continue;
+        if (n < want) best[n++] = { d2, &l };
+        else {
+            unsigned worst = 0;
+            for (unsigned j = 1; j < n; ++j) if (best[j].d2 > best[worst].d2) worst = j;
+            if (n && d2 < best[worst].d2) best[worst] = { d2, &l };
+        }
+    }
+    std::sort(best, best + n, [](const Ranked& a, const Ranked& b) { return a.d2 < b.d2; });
+    const float gain = intensity * (mode == 2 ? 1.0f : night);
+    for (unsigned i = 0; i < n; ++i) {
+        const ExternalLamp& l = *best[i].lamp;
+        Pick& p = picks[i];
+        p.p[0] = l.x; p.p[1] = l.y; p.p[2] = l.z;
+        p.kind = (l.kind == 0) ? 0 : 1;
+        const float rScaled = (std::min)(30.0f, (std::max)(12.0f, l.range * 1.5f));
+        p.invRange = 1.0f / rScaled;
+        p.rgb[0] = l.r * gain; p.rgb[1] = l.g * gain; p.rgb[2] = l.b * gain;
+    }
+    pickCount = n;
+    status = n ? "SA 2DFX night lights lit" : "SA 2DFX night lights: none nearby";
+}
+
 static void Update(bool clockRunning, unsigned secondsOfDay, bool skyNight) {
     night = clockRunning ? ClockNight(secondsOfDay) : 0.0f;
     if (skyNight) night = 1.0f;
@@ -138,8 +180,8 @@ static void Update(bool clockRunning, unsigned secondsOfDay, bool skyNight) {
     lamps.erase(std::remove_if(lamps.begin(), lamps.end(), [&](const Lamp& l) { return now - l.seen > keepSeconds; }), lamps.end());
     if (!originValid) { status = "Night lamps waiting for the camera"; return; }
     struct Ranked { double d2; const Lamp* lamp; };
-    Ranked best[8]; unsigned n = 0;
-    const unsigned want = unsigned((std::min)((std::max)(maxLights, 0), 8));
+    Ranked best[kMaxLamps]; unsigned n = 0;
+    const unsigned want = unsigned((std::min)((std::max)(maxLights, 0), int(kMaxLamps)));
     const double maxD2 = double(maxDistance) * maxDistance;
     for (const auto& l : lamps) {
         const double dx = l.p[0] - origin[0], dy = l.p[1] - origin[1], dz = l.p[2] - origin[2];
@@ -157,7 +199,8 @@ static void Update(bool clockRunning, unsigned secondsOfDay, bool skyNight) {
     for (unsigned i = 0; i < n; ++i) {
         Pick& p = picks[i];
         std::memcpy(p.p, best[i].lamp->p, sizeof(p.p));
-        p.invRange = 1.0f / (std::max)(best[i].lamp->kind == 0 ? rangeTall : rangeShort, 0.5f);
+        p.kind = best[i].lamp->kind;
+        p.invRange = 1.0f / (std::max)(p.kind == 0 ? rangeTall : rangeShort, 0.5f);
         for (int j = 0; j < 3; ++j) p.rgb[j] = color[j] * gain;
     }
     pickCount = n;
@@ -167,18 +210,21 @@ static void Update(bool clockRunning, unsigned secondsOfDay, bool skyNight) {
 // Per deferred draw, after the native light set is read. texels: 32 float4 rows,
 // [0].w point count, [2+2i] camera-relative position + 1/range, [3+2i] RGB.
 static void Append(float* texels, const double camOrigin[3]) {
-    if (!Active()) return;
     std::memcpy(origin, camOrigin, sizeof(origin));
     originValid = true;
+    if (!Active()) return;
     unsigned count = unsigned(texels[3]);
-    if (count >= 8) { if (pickCount) ++fullSets; return; }
-    for (unsigned i = 0; i < pickCount && count < 8; ++i, ++count) {
+    if (count >= kMaxLamps) { if (pickCount) ++fullSets; return; }
+    for (unsigned i = 0; i < pickCount && count < kMaxLamps; ++i, ++count) {
         const Pick& p = picks[i];
         float* pos = texels + (2 + 2 * count) * 4;
         float* rgb = texels + (3 + 2 * count) * 4;
         for (int j = 0; j < 3; ++j) { pos[j] = float(p.p[j] - camOrigin[j]); rgb[j] = p.rgb[j]; }
         pos[3] = p.invRange;
-        rgb[3] = 0.0f;
+        // Pack downward IES streetlamp profile tag into alpha:
+        //   1.0 = tall hooded cobra-head streetlamp (focused downward road cone)
+        //   0.5 = double/park frosted globe lantern (downward-biased sidewalk pool)
+        rgb[3] = (p.kind == 0) ? 1.0f : 0.5f;
     }
     if (pickCount) { texels[3] = float(count); ++appendedSets; }
 }

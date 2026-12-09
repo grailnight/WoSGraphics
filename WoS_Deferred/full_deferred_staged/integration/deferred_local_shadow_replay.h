@@ -14,12 +14,13 @@ template<class Draw>static void Replay(IDirect3DDevice9*d,const DrawArgs&args,Dr
         fromNear=WosCascadeProbe::nearReady&&g.current==WosCascadeProbe::nearScene;
         if(g.valid!=7||g.shadowActive!=1||(!fromNear&&g.current!=WosCascadeProbe::farScene))return;
         DWORD zwrite=0,blend=0;
-        if(FAILED(d->GetRenderState(D3DRS_ZWRITEENABLE,&zwrite))||!zwrite||FAILED(d->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend))||blend)return;
+        if(!WosDeferredShadow::RenderState(d,D3DRS_ZWRITEENABLE,zwrite)||!zwrite||!WosDeferredShadow::RenderState(d,D3DRS_ALPHABLENDENABLE,blend)||blend)return;
     }
     WosCascadeProbe::CpuTimer replayTimer(WosShadowWork::cpuCurrent.localReplayMs);
     if(!info.valid){
-        IDirect3DVertexShader9*vs=nullptr;if(FAILED(d->GetVertexShader(&vs)))return;
-        kind=WosCascadeProbe::ShaderKind(vs);if(vs)vs->Release();
+        IDirect3DVertexShader9*vs=nullptr;const bool borrowedVs=WosDeferredShadow::PeekVertexShader(vs);
+        if(!borrowedVs&&FAILED(d->GetVertexShader(&vs)))return;
+        kind=WosCascadeProbe::ShaderKind(vs);if(!borrowedVs&&vs)vs->Release();
         if(kind<0){++skipped;return;}
         reg=WosCascadeProbe::kindRegister[kind];
         if(FAILED(d->GetVertexShaderConstantF(reg,original.v,4))){++failures;valid=false;return;}
@@ -93,7 +94,7 @@ template<class Draw>static void Replay(IDirect3DDevice9*d,const DrawArgs&args,Dr
     }
     const D3DRENDERSTATETYPE states[]={D3DRS_SCISSORTESTENABLE,D3DRS_STENCILENABLE,D3DRS_COLORWRITEENABLE,
         D3DRS_CLIPPLANEENABLE,D3DRS_DEPTHBIAS,D3DRS_SLOPESCALEDEPTHBIAS,D3DRS_ZFUNC};
-    DWORD saved[7]={};for(unsigned i=0;i<7;++i)if(FAILED(d->GetRenderState(states[i],&saved[i]))){++failures;valid=false;return;}
+    DWORD saved[7]={};for(unsigned i=0;i<7;++i)if(!WosDeferredShadow::RenderState(d,states[i],saved[i])){++failures;valid=false;return;}
     WosCascadeShadow::HostScope host;bool previous=WosCascadeProbe::busy;WosCascadeProbe::busy=true;
     bool ok=built;
     for(unsigned i=0;i<7;++i)ok=SUCCEEDED(d->SetRenderState(states[i],i==6?D3DCMP_LESSEQUAL:0))&&ok;

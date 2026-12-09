@@ -395,7 +395,10 @@ struct Scope {
         WriteStatus();
         if (ps == kPlain ? !softenPlain : !fixNative) return;
         IDirect3DVertexShader9* vs = nullptr;
-        if (FAILED(device->GetVertexShader(&vs)) || KindOf(vertexShaders, vs) != ps) { Release(vs); ++diag.otherVS; return; }
+        const bool borrowedVs = WosDeferredShadow::PeekVertexShader(vs);
+        if (!borrowedVs && FAILED(device->GetVertexShader(&vs))) { ++diag.otherVS; return; }
+        if (KindOf(vertexShaders, vs) != ps) { if (!borrowedVs) Release(vs); ++diag.otherVS; return; }
+        if (borrowedVs && vs) vs->AddRef();
         nativeVS = vs; kind = ps; d = device;
     }
     ~Scope() { Release(nativeVS); }

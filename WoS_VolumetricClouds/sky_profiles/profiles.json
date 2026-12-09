@@ -1,0 +1,282 @@
+[
+  {
+    "id": 0,
+    "name": "ACT1_DAWN",
+    "file": "0xDB3C0CD2.act1_dawn.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      1.0,
+      0.38,
+      0.2
+    ],
+    "middle": [
+      0.34,
+      0.26,
+      0.46
+    ],
+    "zenith": [
+      0.06,
+      0.15,
+      0.46
+    ],
+    "original_sha256": "1cbed8c9e9305e79d9622ec9dc83d8f1344ae76a197aa6d0fa6cbc0426ea7500",
+    "sha256": "7a8f678aaebb9f65b6b78bdf9a13e1fe566b749c3b2e705dc8d223a79d11df48",
+    "changed_bytes": 28,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT1_DAWN/_0xDB3C0CD2.Act1_dawn.pcapk/0xDB3C0CD2.act1_dawn.wrap.tex"
+  },
+  {
+    "id": 1,
+    "name": "ACT1_NOON",
+    "file": "0xDB41C322.act1_noon.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      0.34,
+      0.72,
+      1.0
+    ],
+    "middle": [
+      0.065,
+      0.34,
+      0.86
+    ],
+    "zenith": [
+      0.018,
+      0.105,
+      0.46
+    ],
+    "original_sha256": "caee8950e262652ea11da4af17e28927c0d921522cd04870ea6845f0c9f22366",
+    "sha256": "aec4e001d285c37883101b1450786ee650621927215f4a82d3755377fa50a613",
+    "changed_bytes": 28,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT1_NOON/_0xDB41C322.Act1_noon.pcapk/0xDB41C322.act1_noon.wrap.tex"
+  },
+  {
+    "id": 2,
+    "name": "ACT1_SUNSET",
+    "file": "0xBED5082A.act1_sunset.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      1.2,
+      0.24,
+      0.06
+    ],
+    "middle": [
+      0.5,
+      0.14,
+      0.17
+    ],
+    "zenith": [
+      0.055,
+      0.07,
+      0.26
+    ],
+    "original_sha256": "5a15818f72cd331ec7afab7b719739faf3a2516bf211084bf007eb753c9898e8",
+    "sha256": "fbeb4014e6c561979fa568e8b9dfb2bc33924fecf4fad994df327b8fd0db2838",
+    "changed_bytes": 28,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT1_SUNSET/_0xBED5082A.Act1_sunset.pcapk/0xBED5082A.act1_sunset.wrap.tex"
+  },
+  {
+    "id": 3,
+    "name": "ACT1_MIDNIGHT",
+    "file": "0x8B45DB9C.act1_midnight.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      0.035,
+      0.055,
+      0.145
+    ],
+    "middle": [
+      0.012,
+      0.021,
+      0.08
+    ],
+    "zenith": [
+      0.004,
+      0.007,
+      0.035
+    ],
+    "original_sha256": "f0e467ddedba6de0e1190e08e6c297d525f24b8f1373176ee7e7d5a2052e7a74",
+    "sha256": "36684e2abff07c12411e01dec1e2423a9fc67e9756e920d7399a1a57107825b5",
+    "changed_bytes": 32,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT1_MIDNIGHT/_0x8B45DB9C.Act1_midnight.pcapk/0x8B45DB9C.act1_midnight.wrap.tex"
+  },
+  {
+    "id": 4,
+    "name": "ACT3_DAWN",
+    "file": "0xDFE65E14.act3_dawn.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      0.78,
+      0.33,
+      0.29
+    ],
+    "middle": [
+      0.3,
+      0.17,
+      0.31
+    ],
+    "zenith": [
+      0.045,
+      0.06,
+      0.2
+    ],
+    "original_sha256": "923aded163f019ca83353450e7563ddfcb53968c7d7764471b2de75ed77a47e1",
+    "sha256": "651f90e16802936a42de6bdb090a6a5f1034e6f05dd7b64f692904acd5f69e86",
+    "changed_bytes": 32,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT3_DAWN/_0xDFE65E14.Act3_dawn.pcapk/0xDFE65E14.act3_dawn.wrap.tex"
+  },
+  {
+    "id": 5,
+    "name": "ACT3_NOON",
+    "file": "0xDFEC1464.act3_noon.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      0.28,
+      0.52,
+      0.44
+    ],
+    "middle": [
+      0.065,
+      0.24,
+      0.25
+    ],
+    "zenith": [
+      0.019,
+      0.08,
+      0.12
+    ],
+    "original_sha256": "458a2285e872dee3ff7551e83c39dd89b9552135187e2cf0f5abbce8e95e2993",
+    "sha256": "d16e22bf56ff03a56e2d9b92ea07e1690af006a46a723c3b1c1f74fdfa9b3bdc",
+    "changed_bytes": 28,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT3_NOON/_0xDFEC1464.Act3_noon.pcapk/0xDFEC1464.act3_noon.wrap.tex"
+  },
+  {
+    "id": 6,
+    "name": "ACT3_SUNSET",
+    "file": "0x9758B1EC.act3_sunset.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      0.95,
+      0.11,
+      0.07
+    ],
+    "middle": [
+      0.33,
+      0.075,
+      0.11
+    ],
+    "zenith": [
+      0.035,
+      0.045,
+      0.14
+    ],
+    "original_sha256": "1dc1f60f003969ac61e47d63ad97f78faed232d05bdd366f89e9e7badb7546fb",
+    "sha256": "9afbea4109c2afd95edb867a708bd38a2a702da83fe98e368b05b26f96c48e2b",
+    "changed_bytes": 32,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT3_SUNSET/_0x9758B1EC.Act3_sunset.pcapk/0x9758B1EC.act3_sunset.wrap.tex"
+  },
+  {
+    "id": 7,
+    "name": "ACT3_MIDNIGHT",
+    "file": "0x935AFDDE.act3_midnight.wrap.tex",
+    "width": 4096,
+    "height": 1024,
+    "data_offset": 168,
+    "horizon": [
+      0.05,
+      0.055,
+      0.125
+    ],
+    "middle": [
+      0.017,
+      0.025,
+      0.06
+    ],
+    "zenith": [
+      0.006,
+      0.011,
+      0.03
+    ],
+    "original_sha256": "92222a4868c4a6efb7f394b263764f2848cf38e36cff8287e5b13144937267aa",
+    "sha256": "39127f3eac8ed86c0d38ae13287e212b5cd2ce99571b81dc1069fde869b1704a",
+    "changed_bytes": 32,
+    "alpha_unchanged": true,
+    "original": "extracted/ACT3_MIDNIGHT/_0x935AFDDE.Act3_midnight.pcapk/0x935AFDDE.act3_midnight.wrap.tex"
+  },
+  {
+    "id": 8,
+    "name": "DAYSKY",
+    "file": "0xF0637915.daysky.wrap.tex",
+    "width": 4096,
+    "height": 512,
+    "data_offset": 168,
+    "horizon": [
+      0.57,
+      0.84,
+      0.83
+    ],
+    "middle": [
+      0.09,
+      0.48,
+      0.61
+    ],
+    "zenith": [
+      0.018,
+      0.18,
+      0.33
+    ],
+    "original_sha256": "6bfb62d54a9522057217110f509377bf88daca520c388b0ea19e72430dade2a8",
+    "sha256": "90e3d69a09967d12e03722579d754a9d2ee5ed0f24c8d33b0dfae9e5be59d985",
+    "changed_bytes": 24,
+    "alpha_unchanged": true,
+    "original": "extracted/DAYSKY/_0xF0637915.daysky.pcapk/0xF0637915.daysky.wrap.tex"
+  },
+  {
+    "id": 9,
+    "name": "NIGHTSKY",
+    "file": "0x0ECB4471.nightsky.wrap.tex",
+    "width": 4096,
+    "height": 512,
+    "data_offset": 168,
+    "horizon": [
+      0.025,
+      0.11,
+      0.14
+    ],
+    "middle": [
+      0.006,
+      0.04,
+      0.068
+    ],
+    "zenith": [
+      0.002,
+      0.012,
+      0.03
+    ],
+    "original_sha256": "56311252220ca3a8dde2318ccf730ed12f7d8e555a58ceffd4f86f217b8f7483",
+    "sha256": "4857125d536089ffb09139284fb089236dc29afc29e1eb50b98e7c5af981b57b",
+    "changed_bytes": 28,
+    "alpha_unchanged": true,
+    "original": "extracted/NIGHTSKY/_0x0ECB4471.nightsky.pcapk/0x0ECB4471.nightsky.wrap.tex"
+  }
+]

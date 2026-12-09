@@ -82,7 +82,8 @@ static void WriteStatus() {
 // ------------------------------------------------------------------ resources
 static IDirect3DDevice9* owner = nullptr;
 static IDirect3DTexture9* mask = nullptr, * copy = nullptr;
-static IDirect3DSurface9* maskRT = nullptr, * copyRT = nullptr;
+static IDirect3DSurface9* maskRT = nullptr, * copyRT = nullptr, * copyMips[4] = {};
+static UINT copyMipLevels = 1;
 static IDirect3DPixelShader9* maskPS = nullptr, * ssrPS = nullptr;
 static UINT width = 0, height = 0;
 static bool shadersTried = false;
@@ -92,7 +93,9 @@ static IUnknown* maskDepth = nullptr;
 static uint32_t maskScene = 0;
 
 static void ReleaseTargets() {
-    Release(maskRT); Release(mask); Release(copyRT); Release(copy);
+    for (unsigned m = 0; m < 4; ++m) Release(copyMips[m]);
+    copyRT = nullptr; copyMipLevels = 1;
+    Release(maskRT); Release(mask); Release(copy);
     Release(maskDepth); maskFrame = -1; maskScene = 0; width = height = 0;
 }
 static void Reset() {
@@ -127,10 +130,27 @@ static bool Targets(IDirect3DDevice9* d, UINT w, UINT h) {
         return SUCCEEDED(d->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &t, nullptr)) &&
                SUCCEEDED(t->GetSurfaceLevel(0, &s));
     };
-    if (!target(mask, maskRT) || !target(copy, copyRT)) {
+    if (!target(mask, maskRT)) {
         ReleaseTargets(); faulted = true; status = "Water reflection target allocation failed";
         return false;
     }
+    // 4-level mipchain on SceneHDR copy for roughness/distance-blurred reflections;
+    // falls back to 1 mip if the driver refuses mipmapped RT allocation.
+    copyMipLevels = (w >= 16 && h >= 16) ? 4u : 1u;
+    if (FAILED(d->CreateTexture(w, h, copyMipLevels, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &copy, nullptr))) {
+        copyMipLevels = 1u;
+        if (FAILED(d->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &copy, nullptr))) {
+            ReleaseTargets(); faulted = true; status = "Water reflection target allocation failed";
+            return false;
+        }
+    }
+    for (UINT m = 0; m < copyMipLevels; ++m) {
+        if (FAILED(copy->GetSurfaceLevel(m, &copyMips[m]))) {
+            ReleaseTargets(); faulted = true; status = "Water reflection mip surface failed";
+            return false;
+        }
+    }
+    copyRT = copyMips[0];
     width = w; height = h;
     return true;
 }
@@ -273,6 +293,8 @@ static void BloomDraw(IDirect3DDevice9* d, bool bloom) {
     } else {
         WosIndirect::State state(d);
         bool drawn = state.valid && SUCCEEDED(d->StretchRect(hdrRT, nullptr, copyRT, nullptr, D3DTEXF_NONE));
+        for (UINT m = 1; m < copyMipLevels && drawn; ++m)
+            drawn = SUCCEEDED(d->StretchRect(copyMips[m - 1], nullptr, copyMips[m], nullptr, D3DTEXF_LINEAR));
         auto check = [&](HRESULT h) { drawn = SUCCEEDED(h) && drawn; };
         if (drawn) {
             check(d->SetDepthStencilSurface(nullptr));
@@ -285,8 +307,9 @@ static void BloomDraw(IDirect3DDevice9* d, bool bloom) {
             check(d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE)); check(d->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID));
             check(d->SetRenderState(D3DRS_COLORWRITEENABLE, 15)); check(d->SetRenderState(D3DRS_MULTISAMPLEMASK, 0xffffffff));
             for (DWORD i = 0; i < 3; ++i) {
-                check(d->SetSamplerState(i, D3DSAMP_MINFILTER, D3DTEXF_POINT)); check(d->SetSamplerState(i, D3DSAMP_MAGFILTER, D3DTEXF_POINT));
-                check(d->SetSamplerState(i, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
+                const D3DTEXTUREFILTERTYPE f = (i == 0 && copyMipLevels > 1) ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+                check(d->SetSamplerState(i, D3DSAMP_MINFILTER, f)); check(d->SetSamplerState(i, D3DSAMP_MAGFILTER, f));
+                check(d->SetSamplerState(i, D3DSAMP_MIPFILTER, (i == 0 && copyMipLevels > 1) ? D3DTEXF_LINEAR : D3DTEXF_NONE));
                 check(d->SetSamplerState(i, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP)); check(d->SetSamplerState(i, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP));
                 check(d->SetSamplerState(i, D3DSAMP_SRGBTEXTURE, 0));
             }

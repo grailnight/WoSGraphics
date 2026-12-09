@@ -158,9 +158,11 @@ static void Observe(IDirect3DDevice9* d) {
     const bool extra = extraObserver && extraWanted && extraWanted();
     if (!mine && !extra) return;
     IDirect3DVertexShader9* vs = nullptr;
-    if (FAILED(d->GetVertexShader(&vs)) || !vs) return;
+    const bool borrowedVs = WosDeferredShadow::PeekVertexShader(vs);
+    if (!borrowedVs && FAILED(d->GetVertexShader(&vs))) return;
+    if (!vs) return;
     const Layout* layout = LayoutOf(vs);
-    vs->Release();
+    if (!borrowedVs) vs->Release();
     if (!layout) return;
     if (layout->world < 0 || layout->scale < 0 || layout->bias < 0) {
         if (extra && extraPropObserver && layout->c2l >= 0 && layout->c2s >= 0) extraPropObserver(d, layout->c2l, layout->c2s);

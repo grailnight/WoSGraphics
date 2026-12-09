@@ -12,8 +12,10 @@ struct Resources {
     IDirect3DTexture9 *color=nullptr,*edges=nullptr,*weights=nullptr,*output=nullptr,*area=nullptr,*search=nullptr;
     IDirect3DSurface9 *colorRT=nullptr,*edgesRT=nullptr,*weightsRT=nullptr,*outputRT=nullptr;
     IDirect3DPixelShader9 *edgePS=nullptr,*weightPS=nullptr,*blendPS=nullptr;
+    IDirect3DStateBlock9 *stateBlock=nullptr;
     UINT width=0,height=0; D3DFORMAT format=D3DFMT_UNKNOWN;
     void Clear(){
+        Release(stateBlock);
         Release(colorRT);Release(edgesRT);Release(weightsRT);Release(outputRT);
         Release(color);Release(edges);Release(weights);Release(output);Release(area);Release(search);
         Release(edgePS);Release(weightPS);Release(blendPS);owner=nullptr;width=height=0;
@@ -48,14 +50,16 @@ static bool Ensure(IDirect3DDevice9*d,const D3DSURFACE_DESC&desc){
 }
 // D3DSBT_ALL omits render targets and depth surfaces. Keep those explicitly.
 struct State {
-    IDirect3DDevice9*d;IDirect3DStateBlock9*block=nullptr;
+    IDirect3DDevice9*d;IDirect3DStateBlock9*block=nullptr;bool borrowed=false;
     IDirect3DSurface9*rt[4]={},*depth=nullptr;
     D3DVIEWPORT9 vp={};RECT scissor={};bool valid=false,dirty=false;
     State(IDirect3DDevice9*dev):d(dev){
         for(UINT i=0;i<4;++i){HRESULT hr=d->GetRenderTarget(i,&rt[i]);if(FAILED(hr)&&(i==0||hr!=D3DERR_NOTFOUND))return;}
         HRESULT hr=d->GetDepthStencilSurface(&depth);if(FAILED(hr)&&hr!=D3DERR_NOTFOUND)return;
         if(FAILED(d->GetViewport(&vp))||FAILED(d->GetScissorRect(&scissor)))return;
-        valid=SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL,&block))&&SUCCEEDED(block->Capture());
+        if(r.owner==d&&r.stateBlock){block=r.stateBlock;borrowed=true;valid=SUCCEEDED(block->Capture());}
+        else if(r.owner==d&&SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL,&r.stateBlock))){block=r.stateBlock;borrowed=true;valid=true;}
+        else if(SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL,&block))){valid=true;}
     }
     bool Restore(){
         if(!dirty)return true;
@@ -68,7 +72,7 @@ struct State {
         check(d->SetViewport(&vp));check(d->SetScissorRect(&scissor));
         if(ok)dirty=false;return ok;
     }
-    ~State(){if(dirty)Restore();Release(block);for(auto*&p:rt)Release(p);Release(depth);}
+    ~State(){if(dirty)Restore();if(!borrowed)Release(block);for(auto*&p:rt)Release(p);Release(depth);}
 };
 static bool Pass(IDirect3DDevice9*d,IDirect3DSurface9*target,IDirect3DPixelShader9*ps,IDirect3DTexture9*t0,IDirect3DTexture9*t1=nullptr,IDirect3DTexture9*t2=nullptr){
     if(FAILED(d->SetTexture(0,nullptr))||FAILED(d->SetTexture(1,nullptr))||FAILED(d->SetTexture(2,nullptr))||FAILED(d->SetRenderTarget(0,target)))return false;

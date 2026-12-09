@@ -95,12 +95,14 @@ float3 LampShafts(float3 ray, float rayLength, float jitter)
                     }
                     integral = marched * dth / k;
                 }
-                // Attenuation to the eye at the brightest point of the chord;
-                // a lamp's glow is a few metres deep, so one point is enough.
+                // Attenuation to the eye + downward streetlamp mist cone (prevents blinding
+                // orange fog spheres rising stories above streetlamp hoods).
                 float tc = t0 + clamp(0, u0, u1);
+                float dy = (ray.y * tc - L.y) / max(L.w, 1.0);
+                float coneAir = lerp(1.0, 0.18, smoothstep(-0.04, 0.36, dy));
                 float eyePath = FogOpticalPath(tc, ray.y);
                 float toEye = exp(-Scatter.w * tc - max(Fog.x, 0) * eyePath);
-                sum += C.rgb * (max(integral, 0) * toEye);
+                sum += C.rgb * (max(integral, 0) * toEye * coneAir);
             }
         }
     }

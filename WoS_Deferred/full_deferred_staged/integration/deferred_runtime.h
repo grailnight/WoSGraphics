@@ -3,21 +3,21 @@
 // Primary opaque rendering: one native geometry invocation writes scene residual
 // and G-buffer data. Resolve failures disable future primary frames; already
 // written residual pixels cannot be described as a complete native fallback.
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_lights.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_paired_lights.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_primary_state.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/primary_guard_builder.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_gpu_profiler.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_state_shadow.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_cascade_shadow.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_sky_height.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_local_shadow.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/night_lamps/night_lamps.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_volumetric.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_cloud_light.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_cloud_shadow.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/material_classes.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/gbuffer_dump.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_lights.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_paired_lights.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_primary_state.h"
+#include "WoS_Deferred/full_deferred_staged/integration/primary_guard_builder.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_gpu_profiler.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_state_shadow.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_cascade_shadow.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_sky_height.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_local_shadow.h"
+#include "WoS_Deferred/night_lamps/night_lamps.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_volumetric.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_cloud_light.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_cloud_shadow.h"
+#include "WoS_Deferred/full_deferred_staged/integration/material_classes.h"
+#include "WoS_Deferred/full_deferred_staged/integration/gbuffer_dump.h"
 #include <cstdlib>
 #include "../../sky_ibl/sky_ibl_runtime.h"
 #include "native_rain.h"
@@ -48,7 +48,31 @@ static bool lightReuse=true;
 // Eligibility verdict reuse, see DrawScope ([Cache] VerdictReuse). The epoch
 // moves whenever the variant table or the shader cache changes.
 static bool verdictReuse=true;
+static bool fastDispatch=true;
+static uint64_t fastDispatchHits=0,fastDispatchMisses=0;
 static unsigned verdictEpoch=1;
+// Saved c221 light-set tag copy from WosConstCache ([Cache] TagCopy).
+struct TagCopyState {
+    bool enabled=true,broken=false;
+    unsigned verify=0;
+    unsigned long long hits=0,misses=0,checks=0,mismatches=0;
+};
+static TagCopyState tagCopy;
+static bool SavedLightTag(IDirect3DDevice9*d,float out[4]){
+    if(tagCopy.enabled&&!tagCopy.broken&&!WosDeferredShadow::suspended&&WosConstCache::PeekPsF(d,221,out)){
+        if((++tagCopy.verify&255u)!=0){++tagCopy.hits;return true;}
+        ++tagCopy.checks;
+        float actual[4]={};
+        if(FAILED(d->GetPixelShaderConstantF(221,actual,1)))return false;
+        if(std::memcmp(actual,out,sizeof(actual))!=0){
+            ++tagCopy.mismatches;tagCopy.broken=true;
+            std::memcpy(out,actual,sizeof(actual));
+        }
+        return true;
+    }
+    ++tagCopy.misses;
+    return SUCCEEDED(d->GetPixelShaderConstantF(221,out,1));
+}
 static void (*receiverInvalidate)()=nullptr;
 static void (*receiverReset)()=nullptr;
 static void InvalidateReceivers(){if(receiverInvalidate)receiverInvalidate();}
@@ -63,7 +87,10 @@ static float RainClass(const std::string&name){
     if(name=="ps_0119.road_mix_diffuse" || name.find(".ground_mix")!=std::string::npos ||
        name.find(".ground_small")!=std::string::npos || name.find(".ground_extra")!=std::string::npos ||
        name.find(".ground4")!=std::string::npos || name.find(".ground10")!=std::string::npos)return 1.f;
-    if(name=="ps_0086.bodycolor_diffuse.scene_alpha"||name=="ps_0045.skinned_transition")return 2.f;
+    if(name=="ps_0086.bodycolor_diffuse.scene_alpha"||name=="ps_0045.skinned_transition"||
+       name=="ps_0088.character_subsurface")return 2.f;
+    if(name.find(".metallic")!=std::string::npos || name.find(".generic_environment")!=std::string::npos ||
+       name=="ps_0026.blend_reflection.scene_alpha" || name=="ps_0090.generic_tint_specmap_fresnel_full_shadow")return 3.f;
     return 0.f;
 }
 static bool contactEnabled=false;
@@ -94,15 +121,28 @@ static bool InvertMatrix(const float in[16],float out[16]){
 static const char* status="Primary deferred OFF";
 static void Fault(const char*message){enabled=false;faulted=true;status=message;InvalidateReceivers();}
 static IDirect3DDevice9* owner=nullptr;
-static IDirect3DTexture9 *gbuffer[4]={}, *lightTexture=nullptr, *resolvedTexture=nullptr;
-static IDirect3DSurface9 *surfaces[4]={}, *resolvedSurface=nullptr;
+static IDirect3DTexture9 *gbuffer[4]={}, *lightTexture=nullptr, *resolvedTexture=nullptr, *sunVisTexture=nullptr;
+static IDirect3DSurface9 *surfaces[4]={}, *resolvedSurface=nullptr, *sunVisSurface=nullptr;
 static IDirect3DPixelShader9* resolveShader=nullptr;
+static IDirect3DPixelShader9* sunVisShader=nullptr;
 static IDirect3DPixelShader9* rainSsrShader=nullptr;
+static IDirect3DPixelShader9* ssrMaskShader=nullptr;
+static IDirect3DTexture9 *ssrMaskTexture=nullptr,*ssrCopyTexture=nullptr;
+static IDirect3DSurface9 *ssrMaskSurface=nullptr,*ssrCopyMips[4]={};
+static IDirect3DTexture9 *symbioteFlowNormal=nullptr;
+static UINT ssrCopyMipLevels=1;
+static uint64_t ssrMaskFrame=0,ssrRenderedFrame=0;
+static uint32_t ssrMaskScene=0;
+static IUnknown* ssrMaskDepth=nullptr;
+static bool temporalAAActive=false;
 // Ambient occlusion, computed from the G-buffer this pipeline already fills and
 // consumed only by the resolve, where the engine environment term is still a
 // separate quantity from the sun. Half of each axis for the term itself, full
 // resolution after the upsample so the resolve pays one point sample for it.
 static IDirect3DPixelShader9 *ambientShader=nullptr,*ambientUpsampleShader=nullptr,*ambientTemporalShader=nullptr;
+static IDirect3DPixelShader9 *linearZShader=nullptr,*linearZMipShader=nullptr;
+static IDirect3DTexture9 *linearZTexture=nullptr,*linearZScratch[2]={};
+static IDirect3DSurface9 *linearZSurface[4]={},*linearZScratchSurface[2]={};
 // Temporal accumulation of the half-resolution sky visibility. The two buffers
 // alternate on every resolve pass (one per geometry batch, each passing the
 // other batch's pixels through), and the camera the history belongs to is
@@ -216,7 +256,7 @@ struct Variant {
     IDirect3DPixelShader9* shader=nullptr;
     IDirect3DPixelShader9* alphaShader=nullptr;
     WosDeferredLights::Binding lights;
-    bool supported=false,requiresAlphaOff=false;
+    bool supported=false,requiresAlphaOff=false,isSkinnedTransition=false;
     unsigned pointCountMultiple=1;
     float rainClass=0;
     // Diffuse-layer sampler registers from the CTAB; -1 until first used.
@@ -310,6 +350,8 @@ static void LoadSettings(){
     WosCascadeShadow::depthBias=ReadSetting("Cascades","DepthBias",WosCascadeShadow::depthBias,0,2);
     WosCascadeShadow::normalBias=ReadSetting("Cascades","NormalBias",WosCascadeShadow::normalBias,0,8);
     WosCascadeShadow::strength=ReadSetting("Cascades","Strength",WosCascadeShadow::strength,0,1);
+    WosCascadeShadow::temporalPcss=ReadSetting("Cascades","TemporalPcss",WosCascadeShadow::temporalPcss?1.f:0.f,0,1)>=.5f;
+    WosCascadeShadow::fastPcss=ReadSetting("Cascades","FastPcss",WosCascadeShadow::fastPcss?1.f:0.f,0,1)>=.5f;
     WosVolumetric::fogEnabled=GetPrivateProfileIntA("AtmosphericFog","Enabled",0,SettingsPath().c_str())!=0;
     WosVolumetric::fogHeightEnabled=GetPrivateProfileIntA("AtmosphericFog","HeightEnabled",0,SettingsPath().c_str())!=0;
     WosVolumetric::fogBaseHeight=ReadSetting("AtmosphericFog","BaseHeight",WosVolumetric::fogBaseHeight,-10000,10000);
@@ -359,6 +401,9 @@ static void LoadSettings(){
     giHoldMrt=GetPrivateProfileIntA("Cache","GiHoldMrt",1,SettingsPath().c_str())!=0;
     lightReuse=GetPrivateProfileIntA("Cache","LightReuse",1,SettingsPath().c_str())!=0;
     verdictReuse=GetPrivateProfileIntA("Cache","VerdictReuse",1,SettingsPath().c_str())!=0;
+    tagCopy.enabled=GetPrivateProfileIntA("Cache","TagCopy",1,SettingsPath().c_str())!=0;
+    WosDeferredShadow::rsFilter=GetPrivateProfileIntA("Cache","RedundantRS",1,SettingsPath().c_str())!=0;
+    fastDispatch=GetPrivateProfileIntA("Dispatch","Fast",1,SettingsPath().c_str())!=0;
     WosDeferredShadow::verifyReadOnly=verdictReuse;
     WosDeferredShadow::SetEnabled(GetPrivateProfileIntA("Cache","Eligibility",1,SettingsPath().c_str())!=0);
     status=enabled?"Deferred direct lighting armed":"Deferred direct lighting OFF";
@@ -393,6 +438,7 @@ static void SaveSettings(){
     put("Cache","GiHoldMrt",giHoldMrt?1.f:0.f);
     put("Cache","LightReuse",lightReuse?1.f:0.f);
     put("Cache","VerdictReuse",verdictReuse?1.f:0.f);
+    put("Dispatch","Fast",fastDispatch?1.f:0.f);
     put("LocalShadows","Enabled",WosLocalShadow::enabled?1.f:0.f);
     put("LocalShadows","Resolution",float(WosLocalShadow::resolution));
     put("LocalShadows","EmitterRadius",WosLocalShadow::emitterRadius);
@@ -422,6 +468,7 @@ static void SaveSettings(){
     put("Cascades","SunAngle",WosCascadeShadow::sunAngle);put("Cascades","SearchDistance",WosCascadeShadow::searchDistance);
     put("Cascades","DepthBias",WosCascadeShadow::depthBias);put("Cascades","NormalBias",WosCascadeShadow::normalBias);
     put("Cascades","Strength",WosCascadeShadow::strength);
+    put("Cascades","TemporalPcss",WosCascadeShadow::temporalPcss?1.f:0.f);put("Cascades","FastPcss",WosCascadeShadow::fastPcss?1.f:0.f);
     put("AtmosphericFog","Enabled",WosVolumetric::fogEnabled?1.f:0.f);
     put("AtmosphericFog","HeightEnabled",WosVolumetric::fogHeightEnabled?1.f:0.f);
     put("AtmosphericFog","BaseHeight",WosVolumetric::fogBaseHeight);
@@ -458,9 +505,15 @@ static void DropBatch(){
 static void ReleaseTargets(){
     if(mrtHeld)ReleaseMrt(owner);DropMrtRefs();mrtHeld=false;
     DropBatch();for(auto*&s:surfaces)Release(s);for(auto*&t:gbuffer)Release(t);
-    Release(resolvedSurface);Release(resolvedTexture);Release(lightTexture);
+    Release(resolvedSurface);Release(resolvedTexture);Release(sunVisSurface);Release(sunVisTexture);Release(lightTexture);
+    Release(ssrMaskSurface);Release(ssrMaskTexture);
+    for(unsigned m=0;m<4;++m)Release(ssrCopyMips[m]);
+    Release(ssrCopyTexture);ssrCopyMipLevels=1;Release(ssrMaskDepth);ssrMaskFrame=0;ssrRenderedFrame=0;ssrMaskScene=0;
     Release(ambientSurface);Release(ambientTexture);Release(ambientFullSurface);Release(ambientFullTexture);
     for(unsigned i=0;i<2;++i){Release(ambientHistorySurface[i]);Release(ambientHistory[i]);}
+    for(unsigned i=0;i<4;++i)Release(linearZSurface[i]);
+    Release(linearZTexture);
+    for(unsigned i=0;i<2;++i){Release(linearZScratchSurface[i]);Release(linearZScratch[i]);}
     ambientHistoryLatched=ambientTemporalThisFrame=ambientTemporalLastFrame=false;
     ambientWidth=ambientHeight=0;width=height=0;
 }
@@ -469,7 +522,7 @@ static void Reset(){
     WosLocalShadow::Reset();
     WosCascadeShadow::Reset();WosVolumetric::Reset();WosRain::Reset();WosCloudLight::Reset();WosCloudSunSync::Reset();WosCloudShadow::Reset();
     if(receiverReset)receiverReset();WosDeferredGpu::Release();WosDeferredShadow::Reset();++verdictEpoch;faulted=false;unsafeDeviceState=false;++frameSerial;receiverGeneration=0;
-    ReleaseTargets();Release(resolveShader);Release(rainSsrShader);Release(ambientShader);Release(ambientUpsampleShader);Release(ambientTemporalShader);
+    ReleaseTargets();Release(symbioteFlowNormal);Release(resolveShader);Release(sunVisShader);Release(rainSsrShader);Release(ssrMaskShader);Release(ambientShader);Release(ambientUpsampleShader);Release(ambientTemporalShader);Release(linearZShader);Release(linearZMipShader);
     for(auto&v:variants){Release(v.shader);Release(v.alphaShader);}variants.clear();
     for(auto&entry:shaderCache){auto*p=entry.first;p->Release();}shaderCache.clear();
     owner=nullptr;loadAttempted=false;busy=false;
@@ -477,6 +530,31 @@ static void Reset(){
     cpuTimings={};lastCpuTimings={};
 }
 namespace MaterialReloadDetail {static bool Tokens(const std::vector<unsigned char>&bytes);}
+static bool LoadDxt5Dds(IDirect3DDevice9*d,const std::string&path,IDirect3DTexture9*&out){
+    Release(out);
+    auto bytes=WosIndirectMaterials::Read(path);
+    if(bytes.size()<128||std::memcmp(bytes.data(),"DDS ",4)!=0)return false;
+    auto u32=[&](size_t off){uint32_t v=0;std::memcpy(&v,bytes.data()+off,4);return v;};
+    const UINT h=u32(12),w=u32(16),mips=(std::max)(1u,u32(28)),fourcc=u32(84);
+    if(!w||!h||fourcc!=0x35545844u)return false;
+    ResourceCreationScope privateResources;
+    IDirect3DTexture9*tex=nullptr;
+    if(FAILED(d->CreateTexture(w,h,mips,0,D3DFMT_DXT5,D3DPOOL_MANAGED,&tex,nullptr))||!tex)return false;
+    size_t offset=128;bool ok=true;
+    for(UINT level=0;level<mips&&ok;++level){
+        const UINT lw=(std::max)(1u,w>>level),lh=(std::max)(1u,h>>level);
+        const UINT bw=(std::max)(1u,(lw+3)/4),bh=(std::max)(1u,(lh+3)/4),row=bw*16u;
+        const size_t levelBytes=size_t(row)*bh;
+        if(offset+levelBytes>bytes.size()){ok=false;break;}
+        D3DLOCKED_RECT rect={};
+        if(FAILED(tex->LockRect(level,&rect,nullptr,0))){ok=false;break;}
+        for(UINT y=0;y<bh;++y)std::memcpy(static_cast<unsigned char*>(rect.pBits)+size_t(y)*rect.Pitch,bytes.data()+offset+size_t(y)*row,row);
+        tex->UnlockRect(level);
+        offset+=levelBytes;
+    }
+    if(!ok){tex->Release();return false;}
+    out=tex;return true;
+}
 static bool Load(IDirect3DDevice9*d){
     if(owner&&owner!=d)Reset();
     if(loadAttempted)return owner==d&&resolveShader&&!variants.empty();
@@ -505,18 +583,23 @@ static bool Load(IDirect3DDevice9*d){
     for(auto entry:{std::make_pair("\\deferred_ambient_occlusion.cso",&ambientShader),
                     std::make_pair("\\deferred_ambient_upsample.cso",&ambientUpsampleShader),
                     std::make_pair("\\deferred_ambient_temporal.cso",&ambientTemporalShader),
+                    std::make_pair("\\deferred_linear_z.cso",&linearZShader),
+                    std::make_pair("\\deferred_linear_z_mip.cso",&linearZMipShader),
+                    std::make_pair("\\deferred_sun_visibility.cso",&sunVisShader),
+                    std::make_pair("\\deferred_ssr_mask.cso",&ssrMaskShader),
                     std::make_pair("\\deferred_rain_ssr.cso",&rainSsrShader)}){
         auto code=WosIndirectMaterials::Read(Directory()+entry.first);
         if(code.empty()||!MaterialReloadDetail::Tokens(code)||
            FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(code.data()),entry.second)))Release(*entry.second);
     }
+    LoadDxt5Dds(d,Directory()+"\\symbiote_flow_nor.dds",symbioteFlowNormal);
     WIN32_FIND_DATAA data={};std::string folder=Directory()+"\\materials\\";
     HANDLE search=FindFirstFileA((folder+"*.input.cso").c_str(),&data);
     if(search!=INVALID_HANDLE_VALUE){
         do{
             if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)continue;
             std::string name=data.cFileName;if(name.size()<=10||variants.size()>=512)continue;
-            name.resize(name.size()-10);Variant v;v.rainClass=RainClass(name);
+            name.resize(name.size()-10);Variant v;v.rainClass=RainClass(name);v.isSkinnedTransition=(name=="ps_0045.skinned_transition");
             v.input=WosIndirectMaterials::Read(folder+name+".input.cso");
             auto output=WosIndirectMaterials::Read(folder+name+".primary.cso");
             if(!MaterialReloadDetail::Tokens(v.input)||!MaterialReloadDetail::Tokens(output)||!WosDeferredLights::Parse(v.input.data(),v.input.size(),v.lights,name.find(".baked_page")!=std::string::npos)||
@@ -532,7 +615,7 @@ static bool Load(IDirect3DDevice9*d){
     status=variants.empty()?"Deferred material shaders unavailable":"Deferred material shaders ready";
     return !variants.empty();
 }
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_material_reload.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_material_reload.h"
 static Variant* Find(IDirect3DDevice9*d,IDirect3DPixelShader9*ps){
     if(!ps||!Load(d))return nullptr;
     auto old=shaderCache.find(ps);
@@ -568,24 +651,64 @@ static bool Targets(IDirect3DDevice9*d,UINT w,UINT h){
     }
     if(ok)ok=SUCCEEDED(d->CreateTexture(w,h,1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&resolvedTexture,nullptr));
     if(ok)ok=SUCCEEDED(resolvedTexture->GetSurfaceLevel(0,&resolvedSurface));
+    if(ok&&sunVisShader){
+        bool sok=SUCCEEDED(d->CreateTexture(w,h,1,D3DUSAGE_RENDERTARGET,D3DFMT_G16R16F,D3DPOOL_DEFAULT,&sunVisTexture,nullptr))
+              &&SUCCEEDED(sunVisTexture->GetSurfaceLevel(0,&sunVisSurface));
+        if(!sok){Release(sunVisSurface);Release(sunVisTexture);}
+    }
     if(ok)ok=SUCCEEDED(d->CreateTexture(32,1024,1,D3DUSAGE_DYNAMIC,D3DFMT_A32B32G32R32F,D3DPOOL_DEFAULT,&lightTexture,nullptr));
     // Half of each axis for the occlusion term, full resolution after the
     // upsample. A failure here leaves both null and the resolve unmodulated,
     // so it must not fail the batch.
     ambientWidth=(w+1)/2;ambientHeight=(h+1)/2;
     if(ok&&ambientShader&&ambientUpsampleShader){
-        bool aok=SUCCEEDED(d->CreateTexture(ambientWidth,ambientHeight,1,D3DUSAGE_RENDERTARGET,D3DFMT_R32F,D3DPOOL_DEFAULT,&ambientTexture,nullptr))
+        // A16B16G16R16F carries (ao, octahedral bentNormal.xy, depth/confidence).
+        bool aok=SUCCEEDED(d->CreateTexture(ambientWidth,ambientHeight,1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&ambientTexture,nullptr))
               &&SUCCEEDED(ambientTexture->GetSurfaceLevel(0,&ambientSurface))
-              &&SUCCEEDED(d->CreateTexture(w,h,1,D3DUSAGE_RENDERTARGET,D3DFMT_R32F,D3DPOOL_DEFAULT,&ambientFullTexture,nullptr))
+              &&SUCCEEDED(d->CreateTexture(w,h,1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&ambientFullTexture,nullptr))
               &&SUCCEEDED(ambientFullTexture->GetSurfaceLevel(0,&ambientFullSurface));
         if(!aok){Release(ambientSurface);Release(ambientTexture);Release(ambientFullSurface);Release(ambientFullTexture);++ambientFailures;}
         // Optional: without the history the upsample reads the raw pass, as before.
         if(aok&&ambientTemporalShader){
             bool hok=true;
-            for(unsigned i=0;i<2&&hok;++i)hok=SUCCEEDED(d->CreateTexture(ambientWidth,ambientHeight,1,D3DUSAGE_RENDERTARGET,D3DFMT_G32R32F,D3DPOOL_DEFAULT,&ambientHistory[i],nullptr))
+            for(unsigned i=0;i<2&&hok;++i)hok=SUCCEEDED(d->CreateTexture(ambientWidth,ambientHeight,1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&ambientHistory[i],nullptr))
                                   &&SUCCEEDED(ambientHistory[i]->GetSurfaceLevel(0,&ambientHistorySurface[i]));
             if(!hok)for(unsigned i=0;i<2;++i){Release(ambientHistorySurface[i]);Release(ambientHistory[i]);}
             ambientHistoryLatched=ambientTemporalLastFrame=false;
+        }
+        // Optional 4-level Linear-Z mipchain (1/2 -> 1/16) for cache-friendly GTAO.
+        if(aok&&linearZShader&&linearZMipShader&&ambientWidth>=16&&ambientHeight>=16){
+            bool zok=SUCCEEDED(d->CreateTexture(ambientWidth,ambientHeight,4,D3DUSAGE_RENDERTARGET,D3DFMT_R32F,D3DPOOL_DEFAULT,&linearZTexture,nullptr));
+            for(unsigned m=0;m<4&&zok;++m)zok=SUCCEEDED(linearZTexture->GetSurfaceLevel(m,&linearZSurface[m]));
+            UINT qw=(std::max)(1u,ambientWidth/2),qh=(std::max)(1u,ambientHeight/2);
+            UINT sw=(std::max)(1u,ambientWidth/8),sh=(std::max)(1u,ambientHeight/8);
+            if(zok)zok=SUCCEEDED(d->CreateTexture(qw,qh,1,D3DUSAGE_RENDERTARGET,D3DFMT_R32F,D3DPOOL_DEFAULT,&linearZScratch[0],nullptr))
+                    &&SUCCEEDED(linearZScratch[0]->GetSurfaceLevel(0,&linearZScratchSurface[0]))
+                    &&SUCCEEDED(d->CreateTexture(sw,sh,1,D3DUSAGE_RENDERTARGET,D3DFMT_R32F,D3DPOOL_DEFAULT,&linearZScratch[1],nullptr))
+                    &&SUCCEEDED(linearZScratch[1]->GetSurfaceLevel(0,&linearZScratchSurface[1]));
+            if(!zok){
+                for(unsigned m=0;m<4;++m)Release(linearZSurface[m]);
+                Release(linearZTexture);
+                for(unsigned i=0;i<2;++i){Release(linearZScratchSurface[i]);Release(linearZScratch[i]);}
+            }
+        }
+        // Optional post-scene Full-City & Puddle SSR mask + 4-level SceneHDR mipchain.
+        if(ssrMaskShader&&rainSsrShader){
+            bool mok=SUCCEEDED(d->CreateTexture(w,h,1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&ssrMaskTexture,nullptr))
+                   &&SUCCEEDED(ssrMaskTexture->GetSurfaceLevel(0,&ssrMaskSurface));
+            if(mok){
+                ssrCopyMipLevels=(w>=16&&h>=16)?4u:1u;
+                if(FAILED(d->CreateTexture(w,h,ssrCopyMipLevels,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&ssrCopyTexture,nullptr))){
+                    ssrCopyMipLevels=1u;
+                    mok=SUCCEEDED(d->CreateTexture(w,h,1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,D3DPOOL_DEFAULT,&ssrCopyTexture,nullptr));
+                }
+                for(UINT m=0;m<ssrCopyMipLevels&&mok;++m)mok=SUCCEEDED(ssrCopyTexture->GetSurfaceLevel(m,&ssrCopyMips[m]));
+            }
+            if(!mok){
+                Release(ssrMaskSurface);Release(ssrMaskTexture);
+                for(unsigned m=0;m<4;++m)Release(ssrCopyMips[m]);
+                Release(ssrCopyTexture);ssrCopyMipLevels=1;
+            }
         }
     }
     if(!ok){ReleaseTargets();status="Deferred target allocation failed";return false;}
@@ -707,9 +830,69 @@ static bool Flush(IDirect3DDevice9*d){
             }
             bool aok=SUCCEEDED(d->SetPixelShaderConstantF(4,screenSize,1))
                    &&SUCCEEDED(d->SetPixelShaderConstantF(5,ao,1))
-                   &&SUCCEEDED(d->SetPixelShaderConstantF(6,upsample,1))
+                   &&SUCCEEDED(d->SetPixelShaderConstantF(6,upsample,1));
+            // Build 4-level Linear-Z mipchain (1/2 -> 1/16) and ray basis for 2-MAD GTAO taps.
+            bool linearZReady=false;
+            float rayBasis[12]={};
+            if(aok&&linearZShader&&linearZMipShader&&linearZTexture&&linearZSurface[3]&&linearZScratchSurface[1]){
+                auto rayAt=[&](double u,double v,double out[3]){
+                    double c[4]={u*2.0-1.0,1.0-v*2.0,0.5,1.0};
+                    for(int r=0;r<3;++r)out[r]=double(camera.relativeInverse[r*4+0])*c[0]+double(camera.relativeInverse[r*4+1])*c[1]+double(camera.relativeInverse[r*4+2])*c[2]+double(camera.relativeInverse[r*4+3])*c[3];
+                };
+                double r00[3],r10[3],r01[3];
+                rayAt(0.0,0.0,r00);rayAt(1.0,0.0,r10);rayAt(0.0,1.0,r01);
+                bool zok=SUCCEEDED(d->SetRenderTarget(0,linearZSurface[0]))
+                       &&SUCCEEDED(d->SetTexture(0,depthTexture))
+                       &&SUCCEEDED(TrackedSetPixelShader(d,linearZShader))
+                       &&WosIndirect::Quad(d,ambientWidth,ambientHeight);
+                UINT mw[4]={ambientWidth,(std::max)(1u,ambientWidth/2),(std::max)(1u,ambientWidth/4),(std::max)(1u,ambientWidth/8)};
+                UINT mh[4]={ambientHeight,(std::max)(1u,ambientHeight/2),(std::max)(1u,ambientHeight/4),(std::max)(1u,ambientHeight/8)};
+                // Mip 1 (1/4): read linearZTexture mip 0 -> linearZScratch[0] -> StretchRect to linearZSurface[1]
+                if(zok){
+                    float mi[4]={1.f/float(mw[0]),1.f/float(mh[0]),0.f,0.f};
+                    zok=SUCCEEDED(d->SetPixelShaderConstantF(4,mi,1))
+                      &&SUCCEEDED(d->SetRenderTarget(0,linearZScratchSurface[0]))
+                      &&SUCCEEDED(d->SetTexture(0,linearZTexture))
+                      &&SUCCEEDED(TrackedSetPixelShader(d,linearZMipShader))
+                      &&WosIndirect::Quad(d,mw[1],mh[1])
+                      &&SUCCEEDED(d->SetTexture(0,nullptr))
+                      &&SUCCEEDED(d->StretchRect(linearZScratchSurface[0],nullptr,linearZSurface[1],nullptr,D3DTEXF_NONE));
+                }
+                // Mip 2 (1/8): read linearZScratch[0] (mip 0) -> linearZSurface[2]
+                if(zok){
+                    float mi[4]={1.f/float(mw[1]),1.f/float(mh[1]),0.f,0.f};
+                    zok=SUCCEEDED(d->SetPixelShaderConstantF(4,mi,1))
+                      &&SUCCEEDED(d->SetRenderTarget(0,linearZSurface[2]))
+                      &&SUCCEEDED(d->SetTexture(0,linearZScratch[0]))
+                      &&WosIndirect::Quad(d,mw[2],mh[2])
+                      &&SUCCEEDED(d->SetTexture(0,nullptr));
+                }
+                // Mip 3 (1/16): read linearZTexture mip 2 -> linearZScratch[1] -> StretchRect to linearZSurface[3]
+                if(zok){
+                    float mi[4]={1.f/float(mw[2]),1.f/float(mh[2]),2.f,0.f};
+                    zok=SUCCEEDED(d->SetPixelShaderConstantF(4,mi,1))
+                      &&SUCCEEDED(d->SetSamplerState(0,D3DSAMP_MIPFILTER,D3DTEXF_POINT))
+                      &&SUCCEEDED(d->SetRenderTarget(0,linearZScratchSurface[1]))
+                      &&SUCCEEDED(d->SetTexture(0,linearZTexture))
+                      &&WosIndirect::Quad(d,mw[3],mh[3])
+                      &&SUCCEEDED(d->SetTexture(0,nullptr))
+                      &&SUCCEEDED(d->SetSamplerState(0,D3DSAMP_MIPFILTER,D3DTEXF_NONE))
+                      &&SUCCEEDED(d->StretchRect(linearZScratchSurface[1],nullptr,linearZSurface[3],nullptr,D3DTEXF_NONE));
+                }
+                // Restore Screen.xy in c4 for the GTAO pass.
+                zok=SUCCEEDED(d->SetPixelShaderConstantF(4,screenSize,1))&&zok;
+                if(zok){
+                    rayBasis[0]=float(r00[0]);rayBasis[1]=float(r00[1]);rayBasis[2]=float(r00[2]);rayBasis[3]=1.f;
+                    rayBasis[4]=float(r10[0]-r00[0]);rayBasis[5]=float(r10[1]-r00[1]);rayBasis[6]=float(r10[2]-r00[2]);rayBasis[7]=0.f;
+                    rayBasis[8]=float(r01[0]-r00[0]);rayBasis[9]=float(r01[1]-r00[1]);rayBasis[10]=float(r01[2]-r00[2]);rayBasis[11]=0.f;
+                    linearZReady=true;
+                }
+            }
+            if(aok)aok=SUCCEEDED(d->SetPixelShaderConstantF(7,rayBasis,3))
                    &&SUCCEEDED(d->SetRenderTarget(0,ambientSurface))
                    &&SUCCEEDED(d->SetTexture(0,depthTexture))&&SUCCEEDED(d->SetTexture(1,gbuffer[1]))
+                   &&SUCCEEDED(d->SetTexture(2,linearZReady?linearZTexture:nullptr))
+                   &&SUCCEEDED(d->SetSamplerState(2,D3DSAMP_MIPFILTER,linearZReady?D3DTEXF_POINT:D3DTEXF_NONE))
                    &&SUCCEEDED(TrackedSetPixelShader(d,ambientShader));
             // World-space rays against the top-down height map. Unbound, c51.z
             // is zero and the pass is the screen-space estimate alone.
@@ -758,7 +941,7 @@ static bool Flush(IDirect3DDevice9*d){
             if(aok){ambientReady=true;++ambientFrames;}else{++ambientFailures;ok=false;}
         }
         float screen[4]={1.f/width,1.f/height,1024.f,float(debugView)};
-        float forward[16]={};bool forwardValid=(contactEnabled||rainEnabled)&&InvertMatrix(camera.relativeInverse,forward);bool contact=contactEnabled&&forwardValid;
+        float forward[16]={};bool forwardValid=(contactEnabled||rainEnabled||rainReflections>0.f)&&InvertMatrix(camera.relativeInverse,forward);bool contact=contactEnabled&&forwardValid;
         if(contactEnabled&&!contact)++contactMatrixFailures;
         float settings[4]={intensity,specularIntensity,contact?contactLength:0.f,contactThickness};
         float contactParams[4]={float(contactSteps),contactStrength,contactBias,lampSpecularCut};
@@ -769,7 +952,7 @@ static bool Flush(IDirect3DDevice9*d){
         if(forwardValid)check(d->SetPixelShaderConstantF(7,forward,4));
         float rain[4]={rainEnabled?1.f:0.f,rainWetness,rainPuddles,rainRipples};
         float rainOrigin[4]={float(camera.worldOrigin[0]),float(camera.worldOrigin[1]),float(camera.worldOrigin[2]),float(GetTickCount64()%600000)*.001f};
-        float rainReflection[4]={rainSize,forwardValid?rainReflections:0.f,60.f,.7f};
+        float rainReflection[4]={rainSize,forwardValid?rainReflections:0.f,220.f,.85f};
         check(d->SetPixelShaderConstantF(40,rain,1));
         check(d->SetPixelShaderConstantF(41,rainOrigin,1));
         check(d->SetPixelShaderConstantF(42,rainReflection,1));
@@ -798,7 +981,24 @@ static bool Flush(IDirect3DDevice9*d){
         }
         // Zero strength, or no buffer, leaves the resolve reproducing its
         // previous output bit for bit rather than multiplying by a rounded one.
-        float ambient[4]={ambientReady?ambientStrength:0.f,0,lampSmooth,0};
+        bool sunVisReady=false;
+        if(ok&&sunVisShader&&sunVisSurface&&sunVisTexture){
+            float pcssTune[4]={(WosCascadeShadow::temporalPcss&&temporalAAActive)?float(ambientFrameNumber%64u):0.f,
+                               WosCascadeShadow::fastPcss?1.f:0.f,0.f,0.f};
+            check(d->SetPixelShaderConstantF(31,pcssTune,1));
+            check(d->SetRenderTarget(0,sunVisSurface));
+            check(TrackedSetPixelShader(d,sunVisShader));
+            if(ok){WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionSunVisibility);ok=WosIndirect::Quad(d,width,height);}
+            check(d->SetRenderTarget(0,resolvedSurface));
+            if(ok){
+                sunVisReady=true;
+                check(d->SetTexture(7,sunVisTexture));
+                check(d->SetSamplerState(7,D3DSAMP_MINFILTER,D3DTEXF_POINT));check(d->SetSamplerState(7,D3DSAMP_MAGFILTER,D3DTEXF_POINT));
+                check(d->SetSamplerState(7,D3DSAMP_MIPFILTER,D3DTEXF_NONE));check(d->SetSamplerState(7,D3DSAMP_ADDRESSU,D3DTADDRESS_CLAMP));
+                check(d->SetSamplerState(7,D3DSAMP_ADDRESSV,D3DTADDRESS_CLAMP));check(d->SetSamplerState(7,D3DSAMP_SRGBTEXTURE,0));
+            }
+        }
+        float ambient[4]={ambientReady?ambientStrength:0.f,0,lampSmooth,sunVisReady?1.f:0.f};
         check(d->SetPixelShaderConstantF(28,ambient,1));
         check(d->SetTexture(8,ambientReady?ambientFullTexture:nullptr));
         check(d->SetSamplerState(8,D3DSAMP_MINFILTER,D3DTEXF_POINT));check(d->SetSamplerState(8,D3DSAMP_MAGFILTER,D3DTEXF_POINT));
@@ -808,21 +1008,23 @@ static bool Flush(IDirect3DDevice9*d){
         check(TrackedSetPixelShader(d,resolveShader));
         if(ok){WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionResolve);ok=WosIndirect::Quad(d,width,height);}
         if(ok){WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionResolve);ok=WosSkyIBL::Render(d,camera.scene,debugView,[&](){return WosIndirect::Quad(d,width,height);},TrackedSetPixelShader);}
-        // Post-resolve rain puddle SSR: snapshot the finished lit HDR (deferred + Sky IBL)
-        // into sceneColor so sceneTexture reflects lit buildings, lamps, and open sky.
-        if(ok&&rainEnabled&&rainReflections>0.f&&rainSsrShader&&forwardValid&&debugView==0){
+        // Accumulate glossy/puddle surface mask across all batches of this frame;
+        // BloomCitySSR traces reflections ONCE at the bloom composite when the ENTIRE city,
+        // autumn trees, traffic lights, skybox, and Spider-Man are all in SceneHDR + SceneDepth!
+        if(ok&&rainReflections>0.f&&ssrMaskShader&&ssrMaskSurface&&rainSsrShader&&debugView==0){
             WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionResolve);
-            check(d->SetTexture(0,nullptr));check(d->SetTexture(6,nullptr));
-            check(d->StretchRect(resolvedSurface,nullptr,sceneColor,nullptr,D3DTEXF_NONE));
-            check(d->SetTexture(0,sceneTexture));
-            check(d->SetSamplerState(0,D3DSAMP_MINFILTER,D3DTEXF_LINEAR));
-            check(d->SetSamplerState(0,D3DSAMP_MAGFILTER,D3DTEXF_LINEAR));
-            check(d->SetRenderState(D3DRS_COLORWRITEENABLE,7));
-            check(TrackedSetPixelShader(d,rainSsrShader));
-            if(ok)ok=WosIndirect::Quad(d,width,height);
+            check(d->SetRenderTarget(0,ssrMaskSurface));
+            if(ssrMaskFrame!=frameSerial||ssrMaskScene!=camera.scene){
+                check(d->Clear(0,nullptr,D3DCLEAR_TARGET,0,1.f,0));
+                Release(ssrMaskDepth);
+                if(depthTexture&&SUCCEEDED(depthTexture->QueryInterface(IID_IUnknown,reinterpret_cast<void**>(&ssrMaskDepth)))){
+                    ssrMaskFrame=frameSerial;ssrMaskScene=camera.scene;
+                }
+            }
             check(d->SetRenderState(D3DRS_COLORWRITEENABLE,15));
-            check(d->SetSamplerState(0,D3DSAMP_MINFILTER,D3DTEXF_POINT));
-            check(d->SetSamplerState(0,D3DSAMP_MAGFILTER,D3DTEXF_POINT));
+            check(TrackedSetPixelShader(d,ssrMaskShader));
+            if(ok)ok=WosIndirect::Quad(d,width,height);
+            check(d->SetRenderTarget(0,resolvedSurface));
         }
         for(unsigned i=0;i<10;++i)check(d->SetTexture(i,nullptr));
         // Restore the native target before committing the completed result.
@@ -833,6 +1035,70 @@ static bool Flush(IDirect3DDevice9*d){
     if(ok){++resolves;faulted=false;status="Primary deferred active (one geometry draw)";if(receiverMerge){WosDeferredGpu::Scope gpu(d,WosDeferredGpu::SectionGiMerge);receiverMerge(d);}}
     else{++failures;Fault("Primary resolve failed; disabled, current frame may retain residual lighting");}
     DropBatch();busy=false;return ok;
+}
+// Post-scene Full-City & Puddle SSR: runs once per frame at the native bloom composite
+// when ALL opaque/fallback draws (buildings, trees, skybox, Spider-Man) are in SceneHDR.
+static void BloomCitySSR(IDirect3DDevice9*d,bool bloom){
+    if(!bloom||WosProbe::suppress||busy||!enabled||faulted||debugView!=0||rainReflections<=0.f)return;
+    if(!rainSsrShader||!ssrMaskTexture||!ssrCopyTexture||!ssrCopyMips[0])return;
+    if(ssrMaskFrame!=frameSerial||ssrRenderedFrame==frameSerial||!ssrMaskDepth)return;
+    ssrRenderedFrame=frameSerial;
+    IDirect3DBaseTexture9*bound=nullptr;
+    IDirect3DTexture9*hdr=nullptr,*depth=nullptr;
+    IDirect3DSurface9*hdrRT=nullptr;
+    IUnknown*identity=nullptr;
+    D3DSURFACE_DESC desc={};
+    WosIndirectCamera::Camera cam={};
+    bool ok=SUCCEEDED(d->GetTexture(0,&bound))&&bound
+         &&SUCCEEDED(bound->QueryInterface(IID_IDirect3DTexture9,reinterpret_cast<void**>(&hdr)))
+         &&SUCCEEDED(hdr->GetLevelDesc(0,&desc))&&desc.Format==D3DFMT_A16B16G16R16F
+         &&desc.Width==width&&desc.Height==height
+         &&WosIndirectCamera::Acquire(desc.Width,desc.Height,cam,depth,WosIndirectCamera::CurrentScene())&&depth
+         &&cam.scene==ssrMaskScene
+         &&SUCCEEDED(depth->QueryInterface(IID_IUnknown,reinterpret_cast<void**>(&identity)))&&identity==ssrMaskDepth;
+    float forward[16]={};
+    if(ok)ok=InvertMatrix(cam.relativeInverse,forward)&&SUCCEEDED(hdr->GetSurfaceLevel(0,&hdrRT));
+    if(ok){
+        busy=true;
+        WosIndirect::State state(d);
+        bool drawn=state.valid&&SUCCEEDED(d->StretchRect(hdrRT,nullptr,ssrCopyMips[0],nullptr,D3DTEXF_NONE));
+        for(UINT m=1;m<ssrCopyMipLevels&&drawn;++m)
+            drawn=SUCCEEDED(d->StretchRect(ssrCopyMips[m-1],nullptr,ssrCopyMips[m],nullptr,D3DTEXF_LINEAR));
+        auto check=[&](HRESULT hr){drawn=SUCCEEDED(hr)&&drawn;};
+        if(drawn){
+            check(d->SetDepthStencilSurface(nullptr));
+            for(unsigned i=1;i<state.slots;++i)check(d->SetRenderTarget(i,nullptr));
+            check(d->SetRenderTarget(0,hdrRT));
+            check(d->SetVertexShader(nullptr));check(d->SetFVF(D3DFVF_XYZRHW|D3DFVF_TEX1));
+            for(auto rs:{D3DRS_ZENABLE,D3DRS_ZWRITEENABLE,D3DRS_ALPHABLENDENABLE,D3DRS_ALPHATESTENABLE,
+                         D3DRS_STENCILENABLE,D3DRS_SCISSORTESTENABLE,D3DRS_SRGBWRITEENABLE,D3DRS_FOGENABLE,
+                         D3DRS_CLIPPLANEENABLE,D3DRS_SEPARATEALPHABLENDENABLE})check(d->SetRenderState(rs,0));
+            check(d->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE));check(d->SetRenderState(D3DRS_FILLMODE,D3DFILL_SOLID));
+            check(d->SetRenderState(D3DRS_COLORWRITEENABLE,7));check(d->SetRenderState(D3DRS_MULTISAMPLEMASK,0xffffffff));
+            for(DWORD i=0;i<3;++i){
+                const D3DTEXTUREFILTERTYPE f=(i==0&&ssrCopyMipLevels>1)?D3DTEXF_LINEAR:D3DTEXF_POINT;
+                check(d->SetSamplerState(i,D3DSAMP_MINFILTER,f));check(d->SetSamplerState(i,D3DSAMP_MAGFILTER,f));
+                check(d->SetSamplerState(i,D3DSAMP_MIPFILTER,(i==0&&ssrCopyMipLevels>1)?D3DTEXF_LINEAR:D3DTEXF_NONE));
+                check(d->SetSamplerState(i,D3DSAMP_ADDRESSU,D3DTADDRESS_CLAMP));check(d->SetSamplerState(i,D3DSAMP_ADDRESSV,D3DTADDRESS_CLAMP));
+                check(d->SetSamplerState(i,D3DSAMP_SRGBTEXTURE,0));
+            }
+            float geom[4]={1.f/float(width),1.f/float(height),340.f,float(frameSerial%1024u)};
+            float params[4]={rainReflections,.85f,.25f,0.f};
+            check(d->SetPixelShaderConstantF(0,cam.relativeInverse,4));
+            check(d->SetPixelShaderConstantF(4,geom,1));
+            check(d->SetPixelShaderConstantF(5,params,1));
+            check(d->SetPixelShaderConstantF(6,forward,4));
+            check(d->SetTexture(0,ssrCopyTexture));
+            check(d->SetTexture(1,depth));
+            check(d->SetTexture(2,ssrMaskTexture));
+            check(TrackedSetPixelShader(d,rainSsrShader));
+            if(drawn)drawn=WosIndirect::Quad(d,width,height);
+            for(DWORD i=0;i<3;++i)check(d->SetTexture(i,nullptr));
+        }
+        if(state.valid)state.Restore();
+        busy=false;
+    }
+    Release(hdrRT);Release(identity);Release(depth);Release(hdr);Release(bound);
 }
 static bool BeginBatch(IDirect3DDevice9*d,IDirect3DSurface9*color,IDirect3DSurface9*depth,
                        IDirect3DTexture9*texture,const WosIndirectCamera::Camera&cam,UINT w,UINT h){
@@ -883,6 +1149,7 @@ static bool BeginBatch(IDirect3DDevice9*d,IDirect3DSurface9*color,IDirect3DSurfa
 // full check and compares; a mismatch turns reuse off.
 struct VerdictEntry {
     bool valid=false;
+    uint64_t shadowGen=0;
     WosDeferredShadow::VerdictKey key;
     IDirect3DDevice9*device=nullptr;uint32_t scene=0;unsigned cameraSerial=0;
     bool frameReady=false,allowPrimary=false,mrtHeld=false;
@@ -895,10 +1162,10 @@ struct VerdictEntry {
 struct VerdictCache {
     bool broken=false;unsigned verify=0,last=0,next=0;
     // unkeyed: full checks with reuse on but no key (shadow off or entries unknown).
-    unsigned long long hits=0,misses=0,checks=0,mismatches=0,peeks=0,unkeyed=0;
+    unsigned long long hits=0,genHits=0,misses=0,checks=0,mismatches=0,peeks=0,unkeyed=0;
     VerdictEntry entries[4];
     IDirect3DPixelShader9*ps=nullptr;Variant*variant=nullptr;unsigned psEpoch=0;
-    void Clear(){for(auto&e:entries)e.valid=false;ps=nullptr;variant=nullptr;psEpoch=0;}
+    void Clear(){for(auto&e:entries){e.valid=false;e.shadowGen=0;}ps=nullptr;variant=nullptr;psEpoch=0;}
 };
 static VerdictCache verdictCache;
 static bool SameCamera(const WosIndirectCamera::Camera&a,const WosIndirectCamera::Camera&b){
@@ -987,10 +1254,25 @@ struct DrawScope {
         WosDeferredShadow::Tick(d);
         uint32_t scene=WosIndirectCamera::CurrentScene();
         auto&vc=verdictCache;
-        WosDeferredShadow::VerdictKey key;
         const bool reuse=verdictReuse&&!vc.broken;
-        const bool keyed=reuse&&WosDeferredShadow::Key(key);
-        VerdictEntry*hit=keyed?FindVerdict(d,key,scene,allowPrimary):nullptr;
+        VerdictEntry*hit=nullptr;
+        bool keyed=false;
+        if(reuse&&WosDeferredShadow::VerdictReady()){
+            auto&last=vc.entries[vc.last];
+            if(last.valid&&last.shadowGen==WosDeferredShadow::verdictGeneration&&
+               last.device==d&&last.scene==scene&&last.cameraSerial==WosIndirectCamera::serial&&
+               last.frameReady==WosIndirectCamera::frameReady&&last.allowPrimary==allowPrimary&&
+               last.mrtHeld==mrtHeld&&!std::memcmp(last.surfaces,surfaces,sizeof(last.surfaces))){
+                hit=&last;keyed=true;++vc.genHits;
+            }else{
+                WosDeferredShadow::VerdictKey key;
+                keyed=WosDeferredShadow::Key(key);
+                if(keyed){
+                    hit=FindVerdict(d,key,scene,allowPrimary);
+                    if(hit)hit->shadowGen=WosDeferredShadow::verdictGeneration;
+                }
+            }
+        }
         bool ok=false;UINT tw=0,th=0;
         if(hit&&(++vc.verify&63u)){
             ++vc.hits;ok=hit->ok;depthWriter=hit->depthWriter;
@@ -1017,7 +1299,7 @@ struct DrawScope {
                 WosDeferredShadow::VerdictKey filled;
                 if(WosDeferredShadow::Key(filled)){
                     const unsigned i=vc.next;vc.next=(vc.next+1)&3u;auto&e=vc.entries[i];
-                    e.valid=true;e.key=filled;
+                    e.valid=true;e.shadowGen=WosDeferredShadow::verdictGeneration;e.key=filled;
                     vc.last=i;e.device=d;e.scene=scene;e.cameraSerial=WosIndirectCamera::serial;
                     e.frameReady=WosIndirectCamera::frameReady;e.allowPrimary=allowPrimary;e.mrtHeld=mrtHeld;
                     std::memcpy(e.surfaces,surfaces,sizeof(e.surfaces));
@@ -1062,11 +1344,20 @@ struct DrawScope {
         }
         WosDeferredLights::LightSet lights;bool hasLights;
         {CpuPhase read(cpuTimings.lightsMs);hasLights=variant->supported&&ReadLights(d,variant->lights,cam.worldOrigin,lights,variant->pointCountMultiple);
-         if(hasLights){WosCloudSunSync::Observe(lights.texels.data());WosCloudLight::ApplyToSun(lights.texels.data());WosNightLamps::Append(lights.texels.data(),cam.worldOrigin);WosLocalShadow::Observe(lights,cam.worldOrigin);
+         if(hasLights){
+          // Native midnight directional moonlight is nearly daylight-bright (~0.75..1.12);
+          // attenuate smoothly by real sky darkness into crisp silvery moonlight so upper
+          // skyscrapers stay moody at night while golden sunset remains untouched.
+          if(WosVolumetric::skyNight>1e-3f&&lights.texels[7]<.5f){
+              const float n=WosVolumetric::skyNight,s=1.f-n*.80f;
+              const float tint[3]={1.f-n*.18f,1.f-n*.04f,1.f+n*.14f};
+              for(int j=0;j<3;++j)lights.texels[4+j]*=s*tint[j];
+          }
+          WosCloudSunSync::Observe(lights.texels.data());WosCloudLight::ApplyToSun(lights.texels.data());if(WosCascadeProbe::SaCasters::CityHidden())lights.texels[3]=0.f;WosNightLamps::Append(lights.texels.data(),cam.worldOrigin);WosLocalShadow::Observe(lights,cam.worldOrigin);
           // After the local-shadow observer, so shadow maps keep the native range.
           if(lampRadiusScale!=1.f||lampDim!=0.f){const unsigned count=unsigned(lights.texels[3]);const float inv=1.f/(std::max)(lampRadiusScale,.01f),gain=1.f-lampDim;
            for(unsigned k=0;k<count&&k<WosDeferredLights::MaxPoints;++k){lights.texels[(2+2*k)*4+3]*=inv;for(unsigned j=0;j<3;++j)lights.texels[(3+2*k)*4+j]*=gain;}}}}
-        if(hasLights&&rainEnabled)lights.texels[31*4]=variant->rainClass;
+        if(hasLights)lights.texels[31*4]=variant->rainClass;
         // Material class beside the rain class; written only while active, so
         // an inactive table leaves the light sets exactly as they were.
         if(hasLights&&WosMaterialClasses::Active()){
@@ -1089,20 +1380,42 @@ struct DrawScope {
         // Per draw only the pixel shader and the light-set tag change; the
         // G-buffer targets are held (BindMrt) until something else happens.
         LONGLONG start=CpuTick();float savedTag[4]={};
-        bool ok=!variant->supported||SUCCEEDED(d->GetPixelShaderConstantF(221,savedTag,1));
+        bool ok=!variant->supported||SavedLightTag(d,savedTag);
+        const bool useSymFlow=variant->isSkinnedTransition&&symbioteFlowNormal!=nullptr;
+        IDirect3DBaseTexture9*savedS13=nullptr;
+        DWORD savedS13State[6]={D3DTADDRESS_WRAP,D3DTADDRESS_WRAP,D3DTEXF_LINEAR,D3DTEXF_LINEAR,D3DTEXF_NONE,0};
+        static const D3DSAMPLERSTATETYPE s13Types[6]={D3DSAMP_ADDRESSU,D3DSAMP_ADDRESSV,D3DSAMP_MINFILTER,D3DSAMP_MAGFILTER,D3DSAMP_MIPFILTER,D3DSAMP_SRGBTEXTURE};
+        if(ok&&useSymFlow){
+            if(FAILED(d->GetTexture(13,&savedS13)))savedS13=nullptr;
+            for(unsigned i=0;i<6;++i)d->GetSamplerState(13,s13Types[i],&savedS13State[i]);
+        }
         cpuTimings.captureMs+=CpuElapsed(start);busy=true;
         auto check=[&](HRESULT hr){ok=SUCCEEDED(hr)&&ok;};
         start=CpuTick();
-        bool shaderSet=false;
+        bool shaderSet=false,symFlowBound=false;
         if(ok){
             ok=BindMrt(d);
-            if(ok&&variant->supported){float tag[4]={float(id),0,0,0};check(d->SetPixelShaderConstantF(221,tag,1));}
+            if(ok&&variant->supported){
+                float tag[4]={float(id),float(GetTickCount64()%600000)*0.001f,useSymFlow?1.f:0.f,0.f};
+                check(d->SetPixelShaderConstantF(221,tag,1));
+            }
+            if(ok&&useSymFlow){
+                static const DWORD s13Values[6]={D3DTADDRESS_WRAP,D3DTADDRESS_WRAP,D3DTEXF_LINEAR,D3DTEXF_LINEAR,D3DTEXF_LINEAR,0};
+                check(d->SetTexture(13,symbioteFlowNormal));
+                for(unsigned i=0;i<6;++i)check(d->SetSamplerState(13,s13Types[i],s13Values[i]));
+                symFlowBound=true;
+            }
             if(ok){check(TrackedSetPixelShader(d,variant->shader));shaderSet=true;}
         }
         cpuTimings.bindMs+=CpuElapsed(start);
         auto restoreDraw=[&](){
             bool r=true;
             if(shaderSet)r=SUCCEEDED(TrackedSetPixelShader(d,original))&&r;
+            if(symFlowBound){
+                r=SUCCEEDED(d->SetTexture(13,savedS13))&&r;
+                for(unsigned i=0;i<6;++i)r=SUCCEEDED(d->SetSamplerState(13,s13Types[i],savedS13State[i]))&&r;
+            }
+            Release(savedS13);
             if(variant->supported)r=SUCCEEDED(d->SetPixelShaderConstantF(221,savedTag,1))&&r;
             return r;
         };
@@ -1137,8 +1450,8 @@ static void WriteStatus(bool force=false){
     FILE*f=std::fopen((WosProbe::Root()+"\\full_deferred_status.json").c_str(),"wb");if(!f)return;
     std::fprintf(f,"{\"revision\":3,\"pipeline\":\"primary_geometry\",\"geometry_replays\":0,\"enabled\":%s,\"status\":\"%s\",\"frames\":%u,\"observed_present_fps\":%.3f,\"supported_draws\":%u,\"guard_draws\":%u,\"fallback_draws\":%u,\"resolve_batches\":%u,\"failures\":%u,\"width\":%u,\"height\":%u,\"intensity\":%.4f,\"specular\":%.4f,\"debug_view\":%d,\"contact\":{\"enabled\":%s,\"length\":%.4f,\"thickness\":%.4f,\"steps\":%d,\"strength\":%.4f,\"bias\":%.4f,\"matrix_failures\":%u},\"full_material_coverage\":false,\"native_fallback_preserved\":false,\"unsupported_native_fallback\":true,",
         enabled?"true":"false",status,frames,observedPresentFps,lastSupported,lastGuards,lastFallback,lastResolves,failures,width,height,intensity,specularIntensity,debugView,contactEnabled?"true":"false",contactLength,contactThickness,contactSteps,contactStrength,contactBias,contactMatrixFailures);
-    std::fprintf(f,"\"eligibility_cpu_ms\":%.4f,\"replay_capture_cpu_ms\":%.4f,\"replay_bind_cpu_ms\":%.4f,\"replay_draw_cpu_ms\":%.4f,\"replay_restore_cpu_ms\":%.4f,\"flush_cpu_ms\":%.4f,\"find_cpu_ms\":%.4f,\"bindings_cpu_ms\":%.4f,\"lights_read_cpu_ms\":%.4f,\"light_intern_cpu_ms\":%.4f,\"scope_release_cpu_ms\":%.4f,\"state_blocks\":{\"creates\":%u,\"begins\":%u,\"ends\":%u,\"applies\":%u,\"applies_during_batch\":%u},\"mrt_binds\":%u,\"mrt_releases\":%u,\"gi_hold_mrt\":%d,\"light_reuse\":{\"enabled\":%d,\"broken\":%d,\"hits\":%llu,\"misses\":%llu,\"checks\":%llu,\"mismatches\":%llu},\"verdict_reuse\":{\"enabled\":%d,\"broken\":%d,\"hits\":%llu,\"misses\":%llu,\"checks\":%llu,\"mismatches\":%llu,\"peeks\":%llu,\"unkeyed\":%llu},\"eligibility_calls\":%u,\"replay_calls\":%u,\"flush_calls\":%u,\"cpu_timing_scope\":\"last_frame_submission_wall_time_not_gpu_duration\",",
-        lastCpuTimings.eligibilityMs,lastCpuTimings.captureMs,lastCpuTimings.bindMs,lastCpuTimings.replayMs,lastCpuTimings.restoreMs,lastCpuTimings.flushMs,lastCpuTimings.findMs,lastCpuTimings.bindingsMs,lastCpuTimings.lightsMs,lastCpuTimings.internMs,lastCpuTimings.releaseMs,stateBlockCreates,stateBlockBegins,stateBlockEnds,stateBlockApplies,stateBlockAppliesDuringBatch,mrtBinds,mrtReleases,giHoldMrt?1:0,lightReuse?1:0,lightCache.broken?1:0,lightCache.hits,lightCache.misses,lightCache.checks,lightCache.mismatches,verdictReuse?1:0,verdictCache.broken?1:0,verdictCache.hits,verdictCache.misses,verdictCache.checks,verdictCache.mismatches,verdictCache.peeks,verdictCache.unkeyed,lastCpuTimings.eligibilityCalls,lastCpuTimings.replayCalls,lastCpuTimings.flushCalls);
+    std::fprintf(f,"\"eligibility_cpu_ms\":%.4f,\"replay_capture_cpu_ms\":%.4f,\"replay_bind_cpu_ms\":%.4f,\"replay_draw_cpu_ms\":%.4f,\"replay_restore_cpu_ms\":%.4f,\"flush_cpu_ms\":%.4f,\"find_cpu_ms\":%.4f,\"bindings_cpu_ms\":%.4f,\"lights_read_cpu_ms\":%.4f,\"light_intern_cpu_ms\":%.4f,\"scope_release_cpu_ms\":%.4f,\"state_blocks\":{\"creates\":%u,\"begins\":%u,\"ends\":%u,\"applies\":%u,\"applies_during_batch\":%u},\"mrt_binds\":%u,\"mrt_releases\":%u,\"gi_hold_mrt\":%d,\"light_reuse\":{\"enabled\":%d,\"broken\":%d,\"hits\":%llu,\"misses\":%llu,\"checks\":%llu,\"mismatches\":%llu},\"verdict_reuse\":{\"enabled\":%d,\"broken\":%d,\"hits\":%llu,\"gen_hits\":%llu,\"misses\":%llu,\"checks\":%llu,\"mismatches\":%llu,\"peeks\":%llu,\"unkeyed\":%llu},\"tag_copy\":{\"enabled\":%d,\"broken\":%d,\"hits\":%llu,\"misses\":%llu,\"checks\":%llu,\"mismatches\":%llu},\"fast_dispatch\":{\"enabled\":%d,\"hits\":%llu,\"misses\":%llu},\"eligibility_calls\":%u,\"replay_calls\":%u,\"flush_calls\":%u,\"cpu_timing_scope\":\"last_frame_submission_wall_time_not_gpu_duration\",",
+        lastCpuTimings.eligibilityMs,lastCpuTimings.captureMs,lastCpuTimings.bindMs,lastCpuTimings.replayMs,lastCpuTimings.restoreMs,lastCpuTimings.flushMs,lastCpuTimings.findMs,lastCpuTimings.bindingsMs,lastCpuTimings.lightsMs,lastCpuTimings.internMs,lastCpuTimings.releaseMs,stateBlockCreates,stateBlockBegins,stateBlockEnds,stateBlockApplies,stateBlockAppliesDuringBatch,mrtBinds,mrtReleases,giHoldMrt?1:0,lightReuse?1:0,lightCache.broken?1:0,lightCache.hits,lightCache.misses,lightCache.checks,lightCache.mismatches,verdictReuse?1:0,verdictCache.broken?1:0,verdictCache.hits,verdictCache.genHits,verdictCache.misses,verdictCache.checks,verdictCache.mismatches,verdictCache.peeks,verdictCache.unkeyed,tagCopy.enabled?1:0,tagCopy.broken?1:0,tagCopy.hits,tagCopy.misses,tagCopy.checks,tagCopy.mismatches,fastDispatch?1:0,fastDispatchHits,fastDispatchMisses,lastCpuTimings.eligibilityCalls,lastCpuTimings.replayCalls,lastCpuTimings.flushCalls);
     std::fprintf(f,"\"sky_ibl\":{\"enabled\":%s,\"valid\":%s,\"profile\":%d,\"captures\":%u,\"binds\":%u,\"failures\":%u,\"sky_scene\":%u,\"resolve_scene\":%u},",WosSkyIBL::enabled?"true":"false",WosSkyIBL::valid?"true":"false",WosSkyIBL::profile,WosSkyIBL::captures,WosSkyIBL::binds,WosSkyIBL::failures,WosSkyIBL::skyScene,WosSkyIBL::resolveScene);
     std::fprintf(f,"\"sky_height\":{\"enabled\":%s,\"valid\":%s,\"renders\":%u,\"last_frame_renders\":%u,\"binds\":%u,\"failures\":%u,\"extent\":%.1f,\"ray_length\":%.1f,\"status\":\"%s\"},",WosSkyHeight::enabled?"true":"false",WosSkyHeight::currentValid?"true":"false",WosSkyHeight::renders,WosSkyHeight::lastRenders,WosSkyHeight::binds,WosSkyHeight::failures,WosSkyHeight::extent,WosSkyHeight::rayLength,WosSkyHeight::status);
     std::fprintf(f,"\"cascades\":{\"enabled\":%s,\"mode\":%d,\"resolution\":%d,\"distance\":%.2f,\"sun_angle\":%.4f,\"search_distance\":%.2f,\"depth_bias\":%.4f,\"normal_bias\":%.3f,\"strength\":%.3f,\"tile\":%u,\"stagger\":%d,\"updated_cascades_last_frame\":%u,\"stagger_forced\":%u,\"tile_renders_last_frame\":%u,\"resolve_binds_last_frame\":%u,\"scene_mismatches\":%u,\"failures\":%u,\"replayed_source_draws\":%u,\"skipped_shader_draws\":%u,\"skipped_instance_draws\":%u,\"eye_distance\":%.2f,\"maps_scene\":%u,\"camera_scene\":%u,\"probe_prepare_entries\":%u,\"probe_prepare_calls\":%u,\"probe_ready\":%u,\"probe_failed\":%u,\"probe_status\":\"%s\",\"status\":\"%s\"},",

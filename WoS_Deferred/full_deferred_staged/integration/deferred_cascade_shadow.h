@@ -38,6 +38,10 @@ static float boundaryDither=.06f;
 static int stagger=1;
 // GTA SA district casters from SA_CollisionLoader (inert without that DLL).
 static bool saCasters=true;
+// Temporal PCSS rotates the Vogel disks per frame when TAA/DLAA is active.
+// Fast PCSS reduces tap counts from 12+16 to 8+12 (~30% faster PCSS).
+static bool temporalPcss=true;
+static bool fastPcss=false;
 static unsigned staggerUpdated=4,staggerForced=0;
 
 // Host seam: the deferred runtime publishes its busy flag so that resource
@@ -294,4 +298,26 @@ static bool Bind(IDirect3DDevice9* d,const double origin[3],uint32_t scene){
     ++binds;++frameBinds;return true;
 }
 static void Unbind(IDirect3DDevice9* d){if(d)d->SetTexture(7,nullptr);}
+// Export camera-relative cascade matrices + bias for the x64 Vulkan 1.3 Froxel Compute pass.
+static bool ExportForCompute(const double origin[3],float outRows[48],float outRange[4],float outParams[4],IDirect3DTexture9*&outAtlas){
+    outAtlas=nullptr;
+    if(!enabled||mode<=0||!mapsValid||!atlas||!tile)return false;
+    double dx=origin[0]-mapsEye[0],dy=origin[1]-mapsEye[1],dz=origin[2]-mapsEye[2];
+    double dist=std::sqrt(dx*dx+dy*dy+dz*dz);
+    if(!std::isfinite(dist)||dist>eyeTolerance)return false;
+    for(unsigned i=0;i<4;++i)for(unsigned row=0;row<3;++row){
+        const float* r=absoluteRows[i]+row*4;
+        double tr=double(r[3])+double(r[0])*origin[0]+double(r[1])*origin[1]+double(r[2])*origin[2];
+        if(!std::isfinite(tr)||std::fabs(tr)>1e9)return false;
+        float* dst=outRows+(i*3+row)*4;
+        dst[0]=r[0];dst[1]=r[1];dst[2]=r[2];dst[3]=float(tr);
+    }
+    for(unsigned i=0;i<4;++i)outRange[i]=depthRange[i];
+    outParams[0]=depthBias;
+    outParams[1]=0.5f/float(1024); // half texel of 1024x1024 R32F compute copy
+    outParams[2]=1.f;
+    outParams[3]=strength;
+    outAtlas=atlas;
+    return true;
+}
 }

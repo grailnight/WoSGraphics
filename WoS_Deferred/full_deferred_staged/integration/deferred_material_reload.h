@@ -66,7 +66,7 @@ static bool ReloadMaterials(IDirect3DDevice9*d,std::string&error){
             if(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){error="material input is a directory";return false;}
             std::string name=data.cFileName;
             if(name.size()<=10||next.values.size()>=512){error="material reload exceeds 512 variants or has an invalid name";return false;}
-            name.resize(name.size()-10);Variant v;v.rainClass=RainClass(name);std::vector<unsigned char>output;
+            name.resize(name.size()-10);Variant v;v.rainClass=RainClass(name);v.isSkinnedTransition=(name=="ps_0045.skinned_transition");std::vector<unsigned char>output;
             if(!files.Read(folder+name+".input.cso",v.input,bytesRead,error)||
                !files.Read(folder+name+".primary.cso",output,bytesRead,error))return false;
             if(!MaterialReloadDetail::Tokens(v.input)||!MaterialReloadDetail::Tokens(output)||

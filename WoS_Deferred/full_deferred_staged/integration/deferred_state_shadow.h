@@ -19,14 +19,17 @@
 // so an unhooked build (and every isolated test) reads the real device only.
 #include <windows.h>
 #include <d3d9.h>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 namespace WosDeferredShadow {
 static const unsigned kStates=256;
 static bool requested=true;         // [Cache] Eligibility as the user set it
 static bool enabled=true;           // runtime state; cleared by a mismatch without touching requested
+static bool rsFilter=true;          // skip redundant SetRenderState when shadow already knows identical value
 static bool recording=false;        // BeginStateBlock..EndStateBlock
 static bool hooked=false;           // set by the integration once all setter hooks are patched
+static IDirect3DDevice9* trackedDevice=nullptr;
 // Set by the Reset hook around the whole reset: module resets still call the
 // setters on their way out and the device returns to its defaults inside
 // Reset, so nothing seen meanwhile may be remembered.
@@ -49,7 +52,8 @@ static IDirect3DPixelShader9* shader=nullptr;
 static bool shaderKnown=false;
 static IDirect3DVertexShader9* vertexShader=nullptr;
 static bool vertexShaderKnown=false;
-static unsigned hits=0,fills=0,lastHits=0,lastFills=0;
+static uint64_t verdictGeneration=1;
+static unsigned hits=0,fills=0,lastHits=0,lastFills=0,rsSkipped=0,lastRsSkipped=0;
 static unsigned verifications=0,mismatches=0,invalidations=0,checks=0,resets=0,resetFailures=0;
 // The mismatch that disabled the shadow, in words, for the status file.
 static char mismatchWhat[192]="";
@@ -65,14 +69,23 @@ static char rehookSlots[64]="",foreignSlots[64]="";
 static bool verifyReadOnly=false;
 static unsigned char stateRead[kStates]={};
 
+static bool IsVerdictState(D3DRENDERSTATETYPE type){
+    switch(type){
+        case D3DRS_ZENABLE: case D3DRS_ZWRITEENABLE: case D3DRS_ZFUNC: case D3DRS_ALPHABLENDENABLE:
+        case D3DRS_SRCBLEND: case D3DRS_DESTBLEND: case D3DRS_BLENDOP: case D3DRS_SEPARATEALPHABLENDENABLE:
+        case D3DRS_SRCBLENDALPHA: case D3DRS_DESTBLENDALPHA: case D3DRS_BLENDOPALPHA:
+        case D3DRS_COLORWRITEENABLE: case D3DRS_SRGBWRITEENABLE: case D3DRS_STENCILENABLE: return true;
+        default: return false;
+    }
+}
 static void ReleaseHeld(){if(depthTexture){depthTexture->Release();depthTexture=nullptr;}}
 static void Invalidate(){
     std::memset(stateKnown,0,sizeof(stateKnown));
     for(auto&k:targetKnown)k=false;targetDescOk=false;
     depthKnown=false;depthDescOk=false;viewportKnown=false;shaderKnown=false;vertexShaderKnown=false;
-    ReleaseHeld();++invalidations;
+    ReleaseHeld();++invalidations;++verdictGeneration;
 }
-static void Reset(){Invalidate();recording=false;}
+static void Reset(){Invalidate();recording=false;trackedDevice=nullptr;}
 // Around IDirect3DDevice9::Reset: learn nothing until the call is done, then
 // start clean. The clear on entry also drops the depth container reference,
 // which would make Reset fail. A failed Reset leaves the device lost (the
@@ -92,27 +105,37 @@ static void SetEnabled(bool on){
     requested=on;if(on==enabled)return;
     enabled=on;Invalidate();if(on)mismatchWhat[0]=0;status=on?"Eligibility cache armed":"Eligibility cache OFF";
 }
-static void FrameEnd(){lastHits=hits;lastFills=fills;hits=fills=0;}
+static void FrameEnd(){lastHits=hits;lastFills=fills;lastRsSkipped=rsSkipped;hits=fills=rsSkipped=0;}
 
 // Setter hooks. Callers invoke these only after the real call succeeded.
 static bool Tracking(){return enabled&&hooked&&!recording&&!suspended;}
+static bool SameRenderState(IDirect3DDevice9*d,D3DRENDERSTATETYPE type,DWORD value){
+    if(!Tracking()||unsigned(type)>=kStates)return false;
+    if(d!=trackedDevice){Invalidate();trackedDevice=d;return false;}
+    if(!rsFilter||!stateKnown[type]||renderState[type]!=value)return false;
+    ++rsSkipped;return true;
+}
 static void OnSetRenderState(D3DRENDERSTATETYPE type,DWORD value){
     if(!Tracking()||unsigned(type)>=kStates)return;
+    if(IsVerdictState(type)&&(!stateKnown[type]||renderState[type]!=value))++verdictGeneration;
     renderState[type]=value;stateKnown[type]=1;
 }
 static void OnSetRenderTarget(DWORD index,IDirect3DSurface9*surface){
     if(!Tracking()||index>=4)return;
+    if(index==0||!targetKnown[index]||target[index]!=surface)++verdictGeneration;
     target[index]=surface;targetKnown[index]=true;
     if(index==0){viewportKnown=false;targetDescOk=surface&&SUCCEEDED(surface->GetDesc(&targetDesc));}
 }
 static void OnSetDepthStencil(IDirect3DSurface9*surface){
     if(!Tracking())return;
+    if(!depthKnown||depth!=surface)++verdictGeneration;
     ReleaseHeld();depth=surface;depthKnown=true;
     depthDescOk=surface&&SUCCEEDED(surface->GetDesc(&depthDesc));
     if(surface){IDirect3DTexture9*t=nullptr;if(SUCCEEDED(surface->GetContainer(IID_IDirect3DTexture9,reinterpret_cast<void**>(&t))))depthTexture=t;}
 }
 static void OnSetViewport(const D3DVIEWPORT9*value){
     if(!Tracking()||!value)return;
+    if(!viewportKnown||std::memcmp(&viewport,value,sizeof(viewport))!=0)++verdictGeneration;
     viewport=*value;viewportKnown=true;
 }
 static void OnSetPixelShader(IDirect3DPixelShader9*value){
@@ -133,7 +156,7 @@ static bool RenderState(IDirect3DDevice9*d,D3DRENDERSTATETYPE type,DWORD&out){
     if(unsigned(type)<kStates)stateRead[type]=1;
     if(enabled&&unsigned(type)<kStates&&stateKnown[type]){out=renderState[type];++hits;return true;}
     DWORD value=0;if(FAILED(d->GetRenderState(type,&value)))return false;
-    out=value;if(Tracking()&&unsigned(type)<kStates){renderState[type]=value;stateKnown[type]=1;++fills;}
+    out=value;if(Tracking()&&unsigned(type)<kStates){if(IsVerdictState(type))++verdictGeneration;renderState[type]=value;stateKnown[type]=1;++fills;}
     return true;
 }
 static bool RenderTarget(IDirect3DDevice9*d,DWORD index,IDirect3DSurface9*&out){
@@ -143,6 +166,7 @@ static bool RenderTarget(IDirect3DDevice9*d,DWORD index,IDirect3DSurface9*&out){
     if(FAILED(hr)&&hr!=D3DERR_NOTFOUND)return false;
     out=surface;
     if(Tracking()){
+        ++verdictGeneration;
         target[index]=surface;targetKnown[index]=true;++fills;
         if(index==0)targetDescOk=surface&&SUCCEEDED(surface->GetDesc(&targetDesc));
     }
@@ -159,6 +183,7 @@ static bool DepthStencil(IDirect3DDevice9*d,IDirect3DSurface9*&out){
     if(FAILED(hr)&&hr!=D3DERR_NOTFOUND)return false;
     out=surface;
     if(Tracking()){
+        ++verdictGeneration;
         ReleaseHeld();depth=surface;depthKnown=true;++fills;
         depthDescOk=surface&&SUCCEEDED(surface->GetDesc(&depthDesc));
         if(surface){IDirect3DTexture9*t=nullptr;if(SUCCEEDED(surface->GetContainer(IID_IDirect3DTexture9,reinterpret_cast<void**>(&t))))depthTexture=t;}
@@ -177,7 +202,7 @@ static bool DepthContainer(IDirect3DSurface9*surface,IDirect3DTexture9*&out){
 static bool Viewport(IDirect3DDevice9*d,D3DVIEWPORT9&out){
     if(enabled&&viewportKnown){out=viewport;++hits;return true;}
     D3DVIEWPORT9 value={};if(FAILED(d->GetViewport(&value)))return false;
-    out=value;if(Tracking()){viewport=value;viewportKnown=true;++fills;}
+    out=value;if(Tracking()){++verdictGeneration;viewport=value;viewportKnown=true;++fills;}
     return true;
 }
 static bool PixelShader(IDirect3DDevice9*d,IDirect3DPixelShader9*&out){
@@ -247,6 +272,14 @@ struct VerdictKey {
     unsigned invalidations;
 };
 // False unless the targets, depth, viewport and pixel shader are all known.
+static bool VerdictReady(){
+    return enabled&&hooked&&depthKnown&&viewportKnown&&shaderKnown&&
+           targetKnown[0]&&targetKnown[1]&&targetKnown[2]&&targetKnown[3];
+}
+static bool IsZOff(){
+    return enabled&&stateKnown[D3DRS_ZENABLE]&&stateKnown[D3DRS_ZWRITEENABLE]&&
+           renderState[D3DRS_ZENABLE]==0&&renderState[D3DRS_ZWRITEENABLE]==0;
+}
 static bool Key(VerdictKey&k){
     std::memset(&k,0,sizeof(k));
     if(!enabled||!hooked||!depthKnown||!viewportKnown||!shaderKnown)return false;
@@ -279,8 +312,8 @@ static bool PeekBindings(IDirect3DSurface9*(&rt)[4],IDirect3DSurface9*&ds,IDirec
 }
 
 static void WriteJson(FILE*f){
-    std::fprintf(f,"\"eligibility_cache\":{\"requested\":%s,\"enabled\":%s,\"status\":\"%s\",\"hits\":%u,\"fills\":%u,\"verifications\":%u,\"mismatches\":%u,\"invalidations\":%u,\"resets\":%u,\"reset_failures\":%u,\"suspended\":%s,\"last_reset_hr\":\"0x%08lX\",\"reset_log\":\"%s\",\"rehooks\":%u,\"rehook_slots\":\"%s\",\"foreign_slots\":\"%s\",\"mismatch_detail\":\"%s\"}",
-        requested?"true":"false",enabled?"true":"false",status,lastHits,lastFills,verifications,mismatches,invalidations,resets,
+    std::fprintf(f,"\"eligibility_cache\":{\"requested\":%s,\"enabled\":%s,\"rs_filter\":%s,\"rs_skipped\":%u,\"status\":\"%s\",\"hits\":%u,\"fills\":%u,\"verifications\":%u,\"mismatches\":%u,\"invalidations\":%u,\"resets\":%u,\"reset_failures\":%u,\"suspended\":%s,\"last_reset_hr\":\"0x%08lX\",\"reset_log\":\"%s\",\"rehooks\":%u,\"rehook_slots\":\"%s\",\"foreign_slots\":\"%s\",\"mismatch_detail\":\"%s\"}",
+        requested?"true":"false",enabled?"true":"false",rsFilter?"true":"false",lastRsSkipped,status,lastHits,lastFills,verifications,mismatches,invalidations,resets,
         resetFailures,suspended?"true":"false",(unsigned long)lastResetResult,resetLog,rehooks,rehookSlots,foreignSlots,mismatchWhat);
 }
 }

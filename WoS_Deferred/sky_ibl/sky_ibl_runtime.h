@@ -65,13 +65,19 @@ static void Capture(IDirect3DDevice9*d,uint32_t scene){
     bound->Release();
     if(profile>=0){for(int i=0;i<12;++i)colors[i]=WosSkyIBLData::palette[profile][i];}
     else {
-        float peakH=(std::max)({native[4],native[5],native[6],.00001f});
-        float peakZ=(std::max)({native[8],native[9],native[10],.00001f});
-        for(unsigned c=0;c<3;++c){
-            colors[c]=std::pow((std::max)(native[4+c],0.f)/peakH,2.4f)*peakH;
-            colors[4+c]=(std::max)(native[c],0.f);
-            colors[8+c]=std::pow((std::max)(native[8+c],0.f)/peakZ,4.f)*peakZ*.68f;
-        }
+        // Hue-preserving atmospheric IBL matching rvb_skybox_gradient.hlsl (no neon violet/pink cast).
+        auto grade=[](const float* src,float sat,float lumaPow,float scale,float* dst){
+            float c[3]={(std::max)(src[0],0.f),(std::max)(src[1],0.f),(std::max)(src[2],0.f)};
+            float minRB=(std::min)(c[0],c[2]);
+            c[1]=c[1]+((std::max)(c[1],minRB*.94f)-c[1])*.55f;
+            float luma=c[0]*.2126f+c[1]*.7152f+c[2]*.0722f;
+            if(luma<=1e-5f){dst[0]=dst[1]=dst[2]=0.f;return;}
+            float target=std::pow(luma,lumaPow)*scale/luma;
+            for(int i=0;i<3;++i)dst[i]=(std::max)(luma+(c[i]-luma)*sat,0.f)*target;
+        };
+        grade(native+4,1.28f,1.15f,.90f,colors);
+        grade(native+0,1.12f,1.12f,.86f,colors+4);
+        grade(native+8,1.38f,1.55f,.46f,colors+8);
     }
     valid=true;skyScene=scene;captured=serial;++captures;
 }

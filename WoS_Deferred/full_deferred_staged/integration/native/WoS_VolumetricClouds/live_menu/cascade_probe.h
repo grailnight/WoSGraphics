@@ -7,6 +7,7 @@
 #include "../../../shadow_fast_globals.h"
 #include "../../../shadow_work_cache.h"
 #include "../../../hook_profile.h"
+#include "../../../deferred_state_shadow.h"
 namespace WosCascadeProbe {
 using WosShadowTransform::Matrix4;
 static bool active=false,ready=false,busy=false,continuous=false;
@@ -122,12 +123,20 @@ static bool saCasters=true;  // [Cascades] SaCasters, see DrawSaCasters
 static unsigned staggerFrame=0,staggerForced=0,staggerUpdated=4;
 static WosCascades::V3 cascadeEye[4]={};
 static float cascadeDir[4][3]={};
+static float cascadeSunDir[4][3]={};
+static float freshSunDir[3]={};
 static uint32_t historyScene=0;
 static unsigned StaggerSchedule(unsigned f){
  if(sinkStagger>=2)return 1u|((f&1)==0?2u:((f&2)?8u:4u));
  return 3u|((f&1)?8u:4u);
 }
 static void SelectUpdates(){
+ {
+  const auto&vp=plan.cascades[0].vp;
+  double lx=vp.v[2],ly=vp.v[6],lz=vp.v[10],ll=std::sqrt(lx*lx+ly*ly+lz*lz);
+  if(ll>1e-12&&std::isfinite(ll)){freshSunDir[0]=float(lx/ll);freshSunDir[1]=float(ly/ll);freshSunDir[2]=float(lz/ll);}
+  else {freshSunDir[0]=freshSunDir[1]=freshSunDir[2]=0.f;}
+ }
  updateMask=15;refreshReason=1;
  if(sink){
   staggerUpdated=4;
@@ -137,9 +146,12 @@ static void SelectUpdates(){
   for(unsigned i=0;i<4;++i){
    if(mask&(1u<<i))continue;
    double alignment=0;for(unsigned k=0;k<3;++k)alignment+=double(cameraDepthPlane[k])*cascadeDir[i][k];
+   double sunAlign=0;for(unsigned k=0;k<3;++k)sunAlign+=double(freshSunDir[k])*cascadeSunDir[i][k];
    auto movement=cameraPosition-cascadeEye[i];
    double fresh=plan.cascades[i].farDepth,held=historyPlan.cascades[i].farDepth;
-   if(alignment<.995||WosCascades::Dot(movement,movement)>16||std::abs(fresh-held)>1e-3*(std::max)(1.0,std::abs(fresh))){mask|=1u<<i;++staggerForced;}
+   double span=std::abs(plan.cascades[i].farDepth-plan.cascades[i].nearDepth);
+   double maxMove=(std::max)(4.0,span*0.15);
+   if(alignment<.995||sunAlign<.99995||WosCascades::Dot(movement,movement)>maxMove*maxMove||std::abs(fresh-held)>1e-3*(std::max)(1.0,std::abs(fresh))){mask|=1u<<i;++staggerForced;}
   }
   updateMask=mask;staggerUpdated=0;
   for(unsigned i=0;i<4;++i){if(updateMask&(1u<<i))++staggerUpdated;else plan.cascades[i]=historyPlan.cascades[i];}
@@ -157,7 +169,7 @@ static void SelectUpdates(){
 static unsigned skippedAnimated=0;
 static unsigned replayed=0,skippedShader=0,skippedInstance=0,failed=0,sourceNodes=0,excludedNodes=0;
 namespace SaCasters{static void Release();static bool drawn=false;}
-static void Release(){SaCasters::Release();for(auto&v:projectedMatrices)v.clear();for(auto&v:nearProjectedMatrices)v.clear();nearReady=false;nearScene=0;nearSource={};for(auto&p:nearPasses)p={};nearInstanceIndex.Clear();historyValid=false;updateMask=15;updatePair=0;verified=false;targets.Reset();source={};for(auto&p:passes)p={};instanceIndex.Clear();for(auto&e:shaderKinds)e.first->Release();shaderKinds.clear();for(auto&v:vsCodes)v.clear();if(device)device->Release();device=nullptr;ready=false;}
+static void Release(){SaCasters::Release();for(auto&v:projectedMatrices)v.clear();for(auto&v:nearProjectedMatrices)v.clear();nearReady=false;nearScene=0;nearSource={};for(auto&p:nearPasses)p={};nearInstanceIndex.Clear();historyValid=false;memset(cascadeSunDir,0,sizeof(cascadeSunDir));updateMask=15;updatePair=0;verified=false;targets.Reset();source={};for(auto&p:passes)p={};instanceIndex.Clear();for(auto&e:shaderKinds)e.first->Release();shaderKinds.clear();for(auto&v:vsCodes)v.clear();if(device)device->Release();device=nullptr;ready=false;}
 static void Reset(){active=continuous=false;Release();}
 static std::vector<unsigned char> ReadFile(const std::string &path){FILE*f=std::fopen(path.c_str(),"rb");if(!f)return{};std::fseek(f,0,SEEK_END);long n=std::ftell(f);std::rewind(f);std::vector<unsigned char>b;if(n>0&&n<1048576){b.resize(n);if(std::fread(b.data(),1,n,f)!=size_t(n))b.clear();}std::fclose(f);return b;}
 static int ShaderKind(IDirect3DVertexShader9*vs){
@@ -175,11 +187,14 @@ static void Prepare(IDirect3DDevice9*d,uintptr_t caller){
  source={};for(auto&p:passes)p={};instanceIndex.Clear();
  nearReady=false;nearScene=0;nearSource={};for(auto&p:nearPasses)p={};nearInstanceIndex.Clear();
  std::string reason;if(!verified&&!WosEngineProbe::Verify(reason)){active=false;status="Cascade probe: executable verification failed";return;}
+ if(!verified||(prepareCalls&255u)==0){
+  for(const auto &signature:WosEngineProbe::signatures){unsigned char bytes[32]={};if(!WosEngineProbe::Read(WosEngineProbe::imageBase+signature.rva,bytes,32)||memcmp(bytes,signature.bytes,32)){Reset();status="Cascades disabled: code signature changed";return;}}
+ }
  verified=true;
- for(const auto &signature:WosEngineProbe::signatures){unsigned char bytes[32]={};if(!WosEngineProbe::Read(WosEngineProbe::imageBase+signature.rva,bytes,32)||memcmp(bytes,signature.bytes,32)){Reset();status="Cascades disabled: code signature changed";return;}}
  auto g=WosEngineProbe::ReadGlobals();uint32_t bounds[3]={};size_t used=0;
  if(g.valid!=7||g.current!=g.root||!g.farScene||!WosEngineProbe::Read(0x01115c64,bounds,sizeof(bounds))||!WosEngineProbe::ArenaBounds(bounds,used)){active=false;status="Cascade probe: missing scene arena";return;}
- std::vector<unsigned char> arena(used);if(!WosEngineProbe::Read(bounds[0],arena.data(),used)){active=false;status="Cascade probe: arena read failed";return;}
+ static std::vector<unsigned char> arena;
+ arena.resize(used);if(!WosEngineProbe::Read(bounds[0],arena.data(),used)){active=false;status="Cascade probe: arena read failed";return;}
  auto read=[&](uint32_t p,void*out,size_t n){if(p<bounds[0]||uint64_t(p-bounds[0])+n>arena.size())return false;memcpy(out,arena.data()+p-bounds[0],n);return true;};
  Matrix4 light={},camera={},nativeFar={};uint32_t head=0;
  if(!read(g.nearScene+0x190,&light,sizeof(light))||!read(g.farScene+0x190,&nativeFar,sizeof(nativeFar))||!read(g.farScene+0x414,&head,4)){active=false;status="Cascade probe: bad shadow scene";return;}
@@ -247,9 +262,14 @@ struct Caster {  // layout owned by SA_CollisionLoader (sa_runtime.h), checked b
 };
 using ListFn=unsigned(__cdecl*)(const void**);
 using SizeFn=unsigned(__cdecl*)();
+using IntFn=int(__cdecl*)();
 using EnumFn=BOOL(WINAPI*)(HANDLE,HMODULE*,DWORD,LPDWORD);
 static ListFn list=nullptr;
-static bool mismatch=false,shadersFailed=false;  // drawn: declared with Release, above
+static IntFn cityHiddenFn=nullptr;
+static ListFn nightLightsFn=nullptr;
+static bool cityHiddenCached=false;
+static ULONGLONG cityHiddenChecked=0;
+static bool mismatch=false,nightLightsChecked=false,shadersFailed=false;  // drawn: declared with Release, above
 static ULONGLONG nextScan=0;
 static IDirect3DDevice9*owner=nullptr;
 static IDirect3DVertexShader9*vs=nullptr;
@@ -260,7 +280,7 @@ static std::vector<WosShadowWork::CasterBox> boxes;
 static const DWORD depthOnlyPS[]={0xffff0300,0x05000051,0xa00f0000,0,0,0,0,0x02000001,0x800f0800,0xa0e40000,0x0000ffff};
 // The loader DLL is injected under a stamped name, so look for the export.
 static void Find(){
- if(list||mismatch)return;
+ if((list||mismatch)&&cityHiddenFn&&nightLightsChecked)return;
  const ULONGLONG now=GetTickCount64();if(now<nextScan)return;nextScan=now+2000;
  static EnumFn enumModules=reinterpret_cast<EnumFn>(GetProcAddress(GetModuleHandleA("kernel32.dll"),"K32EnumProcessModules"));
  if(!enumModules)return;
@@ -268,12 +288,41 @@ static void Find(){
  if(!enumModules(GetCurrentProcess(),modules,sizeof(modules),&bytes))return;
  const DWORD n=(std::min)(DWORD(512),bytes/DWORD(sizeof(HMODULE)));
  for(DWORD i=0;i<n;++i){
-  auto l=reinterpret_cast<ListFn>(GetProcAddress(modules[i],"SA_ShadowCasters"));
-  auto z=reinterpret_cast<SizeFn>(GetProcAddress(modules[i],"SA_ShadowCasterSize"));
-  if(!l||!z)continue;
-  if(z()==sizeof(Caster))list=l;else {mismatch=true;status="SA district shadow casters: loader layout mismatch";}
-  return;
+  if(!cityHiddenFn){
+   auto ch=reinterpret_cast<IntFn>(GetProcAddress(modules[i],"SA_CityHidden"));
+   if(ch){
+    cityHiddenFn=ch;
+    nightLightsChecked=true;
+    auto nl=reinterpret_cast<ListFn>(GetProcAddress(modules[i],"SA_NightLights"));
+    auto ns=reinterpret_cast<SizeFn>(GetProcAddress(modules[i],"SA_NightLightSize"));
+    if(nl&&ns&&ns()==32)nightLightsFn=nl;
+   }
+  }
+  if(!list&&!mismatch){
+   auto l=reinterpret_cast<ListFn>(GetProcAddress(modules[i],"SA_ShadowCasters"));
+   auto z=reinterpret_cast<SizeFn>(GetProcAddress(modules[i],"SA_ShadowCasterSize"));
+   if(l&&z){
+    if(z()==sizeof(Caster))list=l;else {mismatch=true;status="SA district shadow casters: loader layout mismatch";}
+   }
+  }
+  if((list||mismatch)&&cityHiddenFn&&nightLightsChecked)return;
  }
+}
+static unsigned NightLights(const void**out){
+ if(!out)return 0;*out=nullptr;
+ if(!nightLightsFn)Find();
+ if(!nightLightsFn)return 0;
+ return nightLightsFn(out);
+}
+static bool CityHidden(){
+ const ULONGLONG now=GetTickCount64();
+ if(!cityHiddenFn)Find();
+ if(!cityHiddenFn){cityHiddenCached=false;return false;}
+ if(now-cityHiddenChecked>=250){
+  cityHiddenChecked=now;
+  cityHiddenCached=(cityHiddenFn()!=0);
+ }
+ return cityHiddenCached;
 }
 static void Release(){if(vs)vs->Release();if(ps)ps->Release();vs=nullptr;ps=nullptr;owner=nullptr;shadersFailed=false;}
 static bool Shaders(IDirect3DDevice9*d){
@@ -397,9 +446,9 @@ template<class Draw>static void Replay(IDirect3DDevice9*d,Draw draw){
  const bool fromNear=sink&&nearReady&&g.current==nearScene;
  if(g.valid!=7||(!fromNear&&g.current!=farScene)||g.shadowActive!=1)return;
  CpuTimer replayTimer(replayCpuMs);
- DWORD zwrite=0,blend=0;if(FAILED(d->GetRenderState(D3DRS_ZWRITEENABLE,&zwrite))||!zwrite||FAILED(d->GetRenderState(D3DRS_ALPHABLENDENABLE,&blend))||blend)return;
+ DWORD zwrite=0,blend=0;if(!WosDeferredShadow::RenderState(d,D3DRS_ZWRITEENABLE,zwrite)||!zwrite||!WosDeferredShadow::RenderState(d,D3DRS_ALPHABLENDENABLE,blend)||blend)return;
  if(sink&&saCasters&&!SaCasters::drawn){SaCasters::drawn=true;DrawSaCasters(d);}
- IDirect3DVertexShader9*vs=nullptr;if(FAILED(d->GetVertexShader(&vs)))return;int kind=ShaderKind(vs);if(vs)vs->Release();if(kind<0){++skippedShader;return;}
+ IDirect3DVertexShader9*vs=nullptr;const bool borrowedVs=WosDeferredShadow::PeekVertexShader(vs);if(!borrowedVs&&FAILED(d->GetVertexShader(&vs)))return;int kind=ShaderKind(vs);if(!borrowedVs&&vs)vs->Release();if(kind<0){++skippedShader;return;}
  // BoneArrayWorld casters cannot be retained across frames without stale silhouettes.
  // Their original game draw still runs; exclude them only from the live cached maps.
  if(continuous&&!sink&&kind==0){++skippedAnimated;return;}
@@ -418,15 +467,17 @@ template<class Draw>static void Replay(IDirect3DDevice9*d,Draw draw){
  for(unsigned i=0;i<5;++i){if(!(updateMask&(1u<<i)))continue;Matrix4&m=targetMatrix[i];if(kind==0){for(unsigned r=0;r<4;++r)for(unsigned c=0;c<4;++c)m.v[r*4+c]=TargetVP(i).v[c*4+r];}else if(kind>=2){const auto&vp=TargetVP(i);for(unsigned c=0;c<4;++c){m.v[c]=vp.v[c];m.v[4+c]=vp.v[8+c];m.v[8+c]=vp.v[4+c];m.v[12+c]=vp.v[12+c];}}else m=compactProjection?(fromNear?nearProjectedMatrices[i][instance]:projectedMatrices[i][instance]):projected[i].instances[instance].shaderWVP;
   // A cascade or the height map the caster's box misses would clip it away.
   if(WosShadowWork::OutsideClip(box,m.v)){++WosShadowWork::cpuCurrent.cascadeCulled;continue;}
-  // Skinned characters stay out of the sky height map: it refreshes every few
-  // frames, so a running hero would leave dark columns where he stood, and a
-  // body is too thin to matter for sky visibility anyway.
-  if(sink&&i==4&&(kind==0||!height))break;
+  // Skinned characters (kind 0) and SpeedTree branches/leaf cards (kind 2, 3)
+  // stay out of the sky height map: it refreshes every few frames, and a
+  // top-down height map treats floating foliage as solid columns down to the
+  // ground, creating pitch-black blotches in leaf gaps next to bright overhang
+  // cutouts. Trees still cast normal shadows in cascades 0..3.
+  if(sink&&i==4&&(kind!=1||!height))break;
   visible|=1u<<i;
  }
  WosHookProfile::Sub(WosHookProfile::CascadeCull);
  if(!visible){++replayed;++WosShadowWork::cpuCurrent.cascadeCasters;return;}
- const D3DRENDERSTATETYPE states[]={D3DRS_SCISSORTESTENABLE,D3DRS_STENCILENABLE,D3DRS_COLORWRITEENABLE,D3DRS_CLIPPLANEENABLE};DWORD saved[4]={};for(unsigned i=0;i<4;++i)if(FAILED(d->GetRenderState(states[i],&saved[i]))){++failed;return;}
+ const D3DRENDERSTATETYPE states[]={D3DRS_SCISSORTESTENABLE,D3DRS_STENCILENABLE,D3DRS_COLORWRITEENABLE,D3DRS_CLIPPLANEENABLE};DWORD saved[4]={};for(unsigned i=0;i<4;++i)if(!WosDeferredShadow::RenderState(d,states[i],saved[i])){++failed;return;}
  busy=true;bool ok=true;for(auto s:states)ok=SUCCEEDED(d->SetRenderState(s,0))&&ok;
  WosShadowTargets::Binding binding;bool sinkOpen=false;
  if(ok&&sink){sinkOpen=sink->begin(d);ok=sinkOpen;}
@@ -470,7 +521,7 @@ static void FrameEnd(){
  if(active&&ready){active=false;busy=true;bool ok=Save();busy=false;status=ok?"Four partial shadow maps saved":"Cascade capture failed";}
  else if(active){active=false;status="Cascade capture: no supported game scene";}
  if(sink){if(!ready||failed){bool wasReady=ready;Release();ready=false;if(wasReady)status="Cascades: replay failed, native shadows retained";}else {historyPlan=plan;historyPosition=cameraPosition;memcpy(historyDepthPlane,cameraDepthPlane,16);historyValid=true;historyScene=mainScene;
-  for(unsigned i=0;i<4;++i)if(updateMask&(1u<<i)){cascadeEye[i]=cameraPosition;memcpy(cascadeDir[i],cameraDepthPlane,12);}
+  for(unsigned i=0;i<4;++i)if(updateMask&(1u<<i)){cascadeEye[i]=cameraPosition;memcpy(cascadeDir[i],cameraDepthPlane,12);memcpy(cascadeSunDir[i],freshSunDir,12);}
   ready=false;status=staggerUpdated<4?"Dynamic cascades rendered, far ones staggered":"Four dynamic cascades rendered";}}
  else if(continuous){if(!ready||failed){Reset();status="Cascades disabled: frame preparation/replay failed";}else {historyPlan=plan;historyPosition=cameraPosition;memcpy(historyDepthPlane,cameraDepthPlane,16);historyValid=true;updatePair=(updatePair+1)&3;ready=false;status="F11: four 1024 cascades ON (one update/frame, native shadows retained)";}}
  else Release();

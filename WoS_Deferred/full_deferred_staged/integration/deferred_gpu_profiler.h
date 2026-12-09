@@ -21,8 +21,8 @@
 #include <algorithm>
 #include <vector>
 namespace WosDeferredGpu {
-enum Section{SectionPrimaryBatch=0,SectionCopyIn,SectionResolve,SectionCopyOut,SectionGiMerge,SectionVolumetric,SectionCount};
-static const char* const kSectionKeys[SectionCount]={"primary_batch","hdr_copy_in","resolve_quad","hdr_copy_out","gi_merge","volumetric"};
+enum Section{SectionPrimaryBatch=0,SectionCopyIn,SectionSunVisibility,SectionResolve,SectionCopyOut,SectionGiMerge,SectionVolumetric,SectionCount};
+static const char* const kSectionKeys[SectionCount]={"primary_batch","hdr_copy_in","sun_visibility","resolve_quad","hdr_copy_out","gi_merge","volumetric"};
 static const unsigned kRing=4;        // frames in flight before a slot is reused
 static const unsigned kStamps=128;    // timestamp queries per slot, frame pair included
 static const unsigned kWindow=256;    // completed frames kept for statistics

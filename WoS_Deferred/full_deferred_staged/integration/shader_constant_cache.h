@@ -35,6 +35,12 @@ static bool PsUntouched(unsigned index,unsigned count,unsigned long long serial)
     for(unsigned r=index;r<kPsF&&r-index<count;++r)if(psStamp[r]>serial)return false;
     return true;
 }
+// Read a single cached PS float register without touching D3D9.
+static bool PeekPsF(IDirect3DDevice9*d,unsigned reg,float out[4]){
+    if(!enabled||!psHooked||recording||d!=owner||reg>=kPsF||!psFValid[reg])return false;
+    std::memcpy(out,psF[reg],sizeof(float)*4);
+    return true;
+}
 using SetFFn=HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*,UINT,const float*,UINT);
 using SetBFn=HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*,UINT,const BOOL*,UINT);
 static SetFFn originalVsF=nullptr,originalPsF=nullptr;

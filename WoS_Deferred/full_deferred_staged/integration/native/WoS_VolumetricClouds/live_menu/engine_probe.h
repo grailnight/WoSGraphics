@@ -18,9 +18,16 @@ static std::string captureFolder;
 struct Globals { uint32_t current=0,root=0,nearScene=0,farScene=0,shadowActive=0,valid=0; };
 static Globals previous;
 // No unguarded dereferences of inferred engine pointers. Failed reads clear output.
+static bool SafeCopyMemory(uintptr_t address,void *out,size_t bytes) {
+    __try {
+        std::memcpy(out,reinterpret_cast<const void*>(address),bytes);
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 static bool Read(uintptr_t address,void *out,size_t bytes) {
-    SIZE_T done=0;
-    if(address<0x10000 || !ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),out,bytes,&done) || done!=bytes) {
+    if(address<0x10000 || !SafeCopyMemory(address,out,bytes)) {
         std::memset(out,0,bytes); return false;
     }
     return true;

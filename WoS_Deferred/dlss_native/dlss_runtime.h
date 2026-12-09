@@ -36,7 +36,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "dxvk_interop.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_DLSS/shared/wos_dlss_ipc.h"
+#include "WoS_DLSS/shared/wos_dlss_ipc.h"
 
 namespace WosDlss {
 
@@ -48,7 +48,26 @@ struct Host {
 static Host host;
 
 // ------------------------------------------------------------------ settings
-static bool enabled = false;                 // DLAA chosen in the menu
+static bool enabled = false;                 // DLAA / DLSS chosen in the menu
+static int qualityMode = 0;                  // 0 DLAA (100%), 1 Quality (67%), 2 Balanced (58%), 3 Performance (50%)
+static float casStrength = 0.35f;            // Vulkan Compute CAS sharpening after DLSS (0 = off)
+static float bloomStrength = 0.28f;          // Vulkan Compute 5-mip Karis cinematic bloom (0 = off)
+static float bloomThreshold = 0.80f;         // Soft-knee bloom highlight threshold
+static float froxelStrength = 0.0f;          // Vulkan Compute Shadowed 3D Froxel Fog (0 = off, 0..1)
+static float froxelTemporalWeight = 0.14f;   // Temporal blend weight for 3D Froxel reprojection
+static IDirect3DTexture9* froxelCascadeAtlas = nullptr;
+static bool froxelCascadeValid = false;
+static float froxelCascadeRows[48] = {};
+static float froxelCascadeRange[4] = {};
+static float froxelShadowParams[4] = {};
+static float froxelSunDir[3] = { 0.265f, 0.866f, -0.424f };
+static float froxelSunColor[3] = { 2.4f, 2.1f, 1.6f };
+static float froxelAnisotropy = 0.72f;
+static float froxelDensity = 0.0018f;
+static float froxelHeightFalloff = 0.006f;
+static float froxelBaseHeight = 140.0f;
+static float froxelMaxDistance = 420.0f;
+static float froxelFogColor[3] = { 0.45f, 0.54f, 0.68f };
 static int preset = 11;                      // NVSDK_NGX_DLSS_Hint_Render_Preset_K (0 = driver default)
 // TAA pixel jitter (geometry shift, y down) -> DLSS jitter offset, and the
 // UV-delta motion -> DLSS pixels. Both measured by WoS_DLSS/test/test_dlss.exe
@@ -135,22 +154,35 @@ struct SharedImage { VkImage image = VK_NULL_HANDLE; VkDeviceMemory memory = VK_
 // Targets of one size. D3D9 objects go on device Reset; the shared Vulkan
 // images and the published configuration survive it.
 struct Targets {
-    UINT width = 0, height = 0; D3DFORMAT colorFormat = D3DFMT_UNKNOWN;
+    UINT width = 0, height = 0;
+    UINT renderWidth = 0, renderHeight = 0;
+    int activeQuality = 0;
+    D3DFORMAT colorFormat = D3DFMT_UNKNOWN;
     IDirect3DTexture9* tex[WosDlssIpc::kImageCount] = {};
     IDirect3DSurface9* surf[WosDlssIpc::kImageCount] = {};
     ID3D9VkInteropTexture* interop[WosDlssIpc::kImageCount] = {};
-    IDirect3DPixelShader9* prepPS = nullptr, * presentPS = nullptr;
+    IDirect3DTexture9* auxCascadeTex = nullptr;
+    IDirect3DSurface9* auxCascadeSurf = nullptr;
+    ID3D9VkInteropTexture* auxCascadeInterop = nullptr;
+    IDirect3DPixelShader9* prepPS = nullptr, * presentPS = nullptr, * cascadeCopyPS = nullptr;
+    IDirect3DStateBlock9* stateBlock = nullptr;
     void ReleaseD3D9() {
+        Release(stateBlock);
         for (uint32_t i = 0; i < WosDlssIpc::kImageCount; ++i) { Release(interop[i]); Release(surf[i]); Release(tex[i]); }
-        Release(prepPS); Release(presentPS);
+        Release(auxCascadeInterop); Release(auxCascadeSurf); Release(auxCascadeTex);
+        Release(prepPS); Release(presentPS); Release(cascadeCopyPS);
     }
     // Shared side
-    UINT sharedWidth = 0, sharedHeight = 0; VkFormat sharedColor = VK_FORMAT_UNDEFINED;
+    UINT sharedWidth = 0, sharedHeight = 0;
+    UINT sharedRenderWidth = 0, sharedRenderHeight = 0;
+    int sharedQuality = -1;
+    VkFormat sharedColor = VK_FORMAT_UNDEFINED;
     SharedImage shared[WosDlssIpc::kImageCount];
+    SharedImage auxCascadeShared;
     uint32_t generation = 0;
 };
 static Targets t;
-static std::vector<unsigned char> prepCode, presentCode;
+static std::vector<unsigned char> prepCode, presentCode, cascadeCopyCode;
 
 // History bookkeeping, mirroring the TAA resolve.
 static unsigned frameNumber = 1, lastResolvedFrame = 0;
@@ -170,7 +202,8 @@ static bool LoadShaders(const std::string& folder) {
     shaderFolder = folder;
     prepCode = read(folder + "\\dlss_prep.cso");
     presentCode = read(folder + "\\dlss_present.cso");
-    Release(t.prepPS); Release(t.presentPS);
+    cascadeCopyCode = read(folder + "\\cascade_copy.cso");
+    Release(t.prepPS); Release(t.presentPS); Release(t.cascadeCopyPS);
     return !prepCode.empty() && !presentCode.empty();
 }
 
@@ -381,6 +414,9 @@ static void DestroyShared() {
         if (image.memory) vk.vkFreeMemory(b.vkDevice, image.memory, nullptr);
         image = SharedImage{};
     }
+    if (t.auxCascadeShared.image) vk.vkDestroyImage(b.vkDevice, t.auxCascadeShared.image, nullptr);
+    if (t.auxCascadeShared.memory) vk.vkFreeMemory(b.vkDevice, t.auxCascadeShared.memory, nullptr);
+    t.auxCascadeShared = SharedImage{};
     t.sharedWidth = t.sharedHeight = 0; t.sharedColor = VK_FORMAT_UNDEFINED;
 }
 
@@ -427,15 +463,36 @@ static void ReleaseD3D9Targets() {
     t.width = t.height = 0;
 }
 
+static void RenderDims(UINT outW, UINT outH, int mode, UINT& rw, UINT& rh) {
+    float scale = 1.0f;
+    switch (mode) {
+        case WosDlssIpc::kQualityMaxQuality: scale = 0.6667f; break;
+        case WosDlssIpc::kQualityBalanced: scale = 0.58f; break;
+        case WosDlssIpc::kQualityMaxPerformance: scale = 0.50f; break;
+        case WosDlssIpc::kQualityUltraPerformance: scale = 0.3333f; break;
+        default: scale = 1.0f; break;
+    }
+    rw = (std::max)(320u, (UINT(float(outW) * scale + 0.5f)) & ~1u);
+    rh = (std::max)(180u, (UINT(float(outH) * scale + 0.5f)) & ~1u);
+    if (rw > outW) rw = outW;
+    if (rh > outH) rh = outH;
+}
+
 // D3D9 textures of this size and their Vulkan images.
 static bool EnsureD3D9(IDirect3DDevice9* d, const D3DSURFACE_DESC& desc) {
-    if (t.tex[0] && t.width == desc.Width && t.height == desc.Height && t.colorFormat == desc.Format) return true;
+    const int mode = (std::max)(0, (std::min)(qualityMode, 3));
+    UINT rw = desc.Width, rh = desc.Height;
+    RenderDims(desc.Width, desc.Height, mode, rw, rh);
+    if (t.tex[0] && t.width == desc.Width && t.height == desc.Height &&
+        t.renderWidth == rw && t.renderHeight == rh && t.activeQuality == mode && t.colorFormat == desc.Format) return true;
     ReleaseD3D9Targets();
-    t.width = t.height = 0;
+    t.width = t.height = t.renderWidth = t.renderHeight = 0;
     if (prepCode.empty() || presentCode.empty()) return Fault("DLAA shaders missing in WoS_Deferred\\dlss");
     const D3DFORMAT formats[WosDlssIpc::kImageCount] = { desc.Format, D3DFMT_R32F, D3DFMT_G16R16F, D3DFMT_A16B16G16R16F };
     for (uint32_t i = 0; i < WosDlssIpc::kImageCount; ++i) {
-        if (FAILED(d->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, formats[i], D3DPOOL_DEFAULT, &t.tex[i], nullptr)) ||
+        const UINT tw = (i == WosDlssIpc::kOutput) ? desc.Width : rw;
+        const UINT th = (i == WosDlssIpc::kOutput) ? desc.Height : rh;
+        if (FAILED(d->CreateTexture(tw, th, 1, D3DUSAGE_RENDERTARGET, formats[i], D3DPOOL_DEFAULT, &t.tex[i], nullptr)) ||
             FAILED(t.tex[i]->GetSurfaceLevel(0, &t.surf[i])) ||
             FAILED(t.tex[i]->QueryInterface(__uuidof(ID3D9VkInteropTexture), reinterpret_cast<void**>(&t.interop[i]))) || !t.interop[i]) {
             t.ReleaseD3D9(); return Fault("DLAA target creation failed");
@@ -444,7 +501,18 @@ static bool EnsureD3D9(IDirect3DDevice9* d, const D3DSURFACE_DESC& desc) {
     }
     if (FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(prepCode.data()), &t.prepPS)) ||
         FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(presentCode.data()), &t.presentPS))) { t.ReleaseD3D9(); return Fault("DLAA shader creation failed"); }
-    t.width = desc.Width; t.height = desc.Height; t.colorFormat = desc.Format;
+    // Optional 1024x1024 R32F copy target for sharing CascadeAtlas with Vulkan 1.3 Compute Froxels.
+    if (!cascadeCopyCode.empty() &&
+        SUCCEEDED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(cascadeCopyCode.data()), &t.cascadeCopyPS)) &&
+        SUCCEEDED(d->CreateTexture(1024, 1024, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &t.auxCascadeTex, nullptr)) &&
+        SUCCEEDED(t.auxCascadeTex->GetSurfaceLevel(0, &t.auxCascadeSurf)) &&
+        SUCCEEDED(t.auxCascadeTex->QueryInterface(__uuidof(ID3D9VkInteropTexture), reinterpret_cast<void**>(&t.auxCascadeInterop))) && t.auxCascadeInterop) {
+        d->ColorFill(t.auxCascadeSurf, nullptr, 0);
+    } else {
+        Release(t.auxCascadeInterop); Release(t.auxCascadeSurf); Release(t.auxCascadeTex); Release(t.cascadeCopyPS);
+    }
+    t.width = desc.Width; t.height = desc.Height; t.renderWidth = rw; t.renderHeight = rh;
+    t.activeQuality = mode; t.colorFormat = desc.Format;
     historyValid = false;
     return true;
 }
@@ -459,7 +527,9 @@ static bool EnsureShared() {
         char why[300]; std::snprintf(why, sizeof(why), "helper: %s", b.shared->status);
         return Fault(why);
     }
-    if (t.sharedWidth != t.width || t.sharedHeight != t.height || t.sharedColor != color) {
+    if (t.sharedWidth != t.width || t.sharedHeight != t.height ||
+        t.sharedRenderWidth != t.renderWidth || t.sharedRenderHeight != t.renderHeight ||
+        t.sharedQuality != t.activeQuality || t.sharedColor != color) {
         // One configuration at a time: the helper copies the config while it
         // applies it, so a newer one must wait until the previous is accepted
         // (a resize drag otherwise tears the copy and leaks skipped handles).
@@ -476,9 +546,17 @@ static bool EnsureShared() {
         const VkFormat formats[WosDlssIpc::kImageCount] = { color, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT };
         const uint32_t input = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         const uint32_t output = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-        for (uint32_t i = 0; i < WosDlssIpc::kImageCount; ++i)
-            if (!CreateShared(t.shared[i], formats[i], i == WosDlssIpc::kOutput ? output : input, t.width, t.height)) { DestroyShared(); return Fault("shared image creation failed"); }
-        t.sharedWidth = t.width; t.sharedHeight = t.height; t.sharedColor = color;
+        for (uint32_t i = 0; i < WosDlssIpc::kImageCount; ++i) {
+            const UINT sw = (i == WosDlssIpc::kOutput) ? t.width : t.renderWidth;
+            const UINT sh = (i == WosDlssIpc::kOutput) ? t.height : t.renderHeight;
+            if (!CreateShared(t.shared[i], formats[i], i == WosDlssIpc::kOutput ? output : input, sw, sh)) { DestroyShared(); return Fault("shared image creation failed"); }
+        }
+        bool hasAuxCascade = false;
+        if (t.auxCascadeInterop && CreateShared(t.auxCascadeShared, VK_FORMAT_R32_SFLOAT, input, 1024, 1024))
+            hasAuxCascade = true;
+        t.sharedWidth = t.width; t.sharedHeight = t.height;
+        t.sharedRenderWidth = t.renderWidth; t.sharedRenderHeight = t.renderHeight;
+        t.sharedQuality = t.activeQuality; t.sharedColor = color;
 
         // UNDEFINED -> GENERAL, then hand ownership to the helper side.
         VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -489,6 +567,10 @@ static bool EnsureShared() {
         for (const SharedImage& s : t.shared) {
             ImageBarrier(b.initCmd, s.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, any);
             ImageBarrier(b.initCmd, s.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, b.family, VK_QUEUE_FAMILY_EXTERNAL, any, 0);
+        }
+        if (hasAuxCascade) {
+            ImageBarrier(b.initCmd, t.auxCascadeShared.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, any);
+            ImageBarrier(b.initCmd, t.auxCascadeShared.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, b.family, VK_QUEUE_FAMILY_EXTERNAL, any, 0);
         }
         vk.vkEndCommandBuffer(b.initCmd);
         vk.vkResetFences(b.vkDevice, 1, &b.initFence);
@@ -501,7 +583,11 @@ static bool EnsureShared() {
         b.initPending = true;
 
         WosDlssIpc::Config& config = b.shared->config;
-        config.width = t.width; config.height = t.height; config.preset = preset; config.createFlags = 0; // LDR, full-res MVs without jitter, depth 0 = near
+        config.renderWidth = t.renderWidth; config.renderHeight = t.renderHeight;
+        config.outputWidth = t.width; config.outputHeight = t.height;
+        config.qualityMode = uint32_t(t.activeQuality);
+        config.preset = preset; config.createFlags = 0; // LDR, low-res MVs without jitter, depth 0 = near
+        config.auxImageCount = 0; config.reserved = 0;
         std::memcpy(config.deviceUUID, b.deviceUUID, 16); std::memcpy(config.driverUUID, b.driverUUID, 16);
         // An NT handle may be exported only once per semaphore: the first
         // generation carries it, the helper keeps its import for later ones.
@@ -517,17 +603,31 @@ static bool EnsureShared() {
             memoryHandle.memory = t.shared[i].memory; memoryHandle.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
             own = nullptr;
             WosDlssIpc::ImageDesc& d = config.images[i];
-            d.format = uint32_t(t.shared[i].format); d.usage = t.shared[i].usage; d.width = t.width; d.height = t.height; d.flags = 0;
+            d.format = uint32_t(t.shared[i].format); d.usage = t.shared[i].usage;
+            d.width = (i == WosDlssIpc::kOutput) ? t.width : t.renderWidth;
+            d.height = (i == WosDlssIpc::kOutput) ? t.height : t.renderHeight;
+            d.flags = 0; d.reserved = 0;
             d.allocationSize = t.shared[i].size;
             if (vk.vkGetMemoryWin32HandleKHR(b.vkDevice, &memoryHandle, &own) != VK_SUCCESS || !(d.handle = uint64_t(uintptr_t(ToHost(own)))))
                 return Fault("image export failed");
+        }
+        if (hasAuxCascade) {
+            VkMemoryGetWin32HandleInfoKHR memoryHandle = { VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR };
+            memoryHandle.memory = t.auxCascadeShared.memory; memoryHandle.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+            own = nullptr;
+            WosDlssIpc::ImageDesc& ad = config.auxImages[WosDlssIpc::kAuxCascadeAtlas];
+            ad.format = uint32_t(t.auxCascadeShared.format); ad.usage = t.auxCascadeShared.usage;
+            ad.width = 1024; ad.height = 1024; ad.flags = 0; ad.reserved = 0;
+            ad.allocationSize = t.auxCascadeShared.size;
+            if (vk.vkGetMemoryWin32HandleKHR(b.vkDevice, &memoryHandle, &own) == VK_SUCCESS && (ad.handle = uint64_t(uintptr_t(ToHost(own)))))
+                config.auxImageCount = 1;
         }
         t.generation = ++generations;
         MemoryBarrier();
         config.generation = t.generation;
         SetEvent(b.event);
         historyValid = false;
-        Log("published %ux%u colour format %d as generation %u", t.width, t.height, int(color), t.generation);
+        Log("published %ux%u->%ux%u mode %d colour format %d as generation %u", t.renderWidth, t.renderHeight, t.width, t.height, t.activeQuality, int(color), t.generation);
     }
     if (b.shared->hostState != WosDlssIpc::kHostReady || b.shared->hostGeneration != t.generation) {
         status = "DLAA: waiting for the helper; TAA meanwhile";
@@ -539,14 +639,16 @@ static bool EnsureShared() {
 
 // D3DSBT_ALL omits render targets and depth surfaces. Keep those explicitly.
 struct State {
-    IDirect3DDevice9* d; IDirect3DStateBlock9* block = nullptr;
+    IDirect3DDevice9* d; IDirect3DStateBlock9* block = nullptr; bool borrowed = false;
     IDirect3DSurface9* rt[4] = {}, * depth = nullptr;
     D3DVIEWPORT9 vp = {}; bool valid = false;
     explicit State(IDirect3DDevice9* dev) : d(dev) {
         for (UINT i = 0; i < 4; ++i) { HRESULT hr = d->GetRenderTarget(i, &rt[i]); if (FAILED(hr) && (i == 0 || hr != D3DERR_NOTFOUND)) return; }
         HRESULT hr = d->GetDepthStencilSurface(&depth); if (FAILED(hr) && hr != D3DERR_NOTFOUND) return;
         if (FAILED(d->GetViewport(&vp))) return;
-        valid = SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &block)) && SUCCEEDED(block->Capture());
+        if (b.device == d && t.stateBlock) { block = t.stateBlock; borrowed = true; valid = SUCCEEDED(block->Capture()); }
+        else if (b.device == d && SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &t.stateBlock))) { block = t.stateBlock; borrowed = true; valid = true; }
+        else if (SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &block))) { valid = true; }
     }
     bool Restore() {
         bool ok = true; auto check = [&](HRESULT h) { ok = SUCCEEDED(h) && ok; };
@@ -557,7 +659,7 @@ struct State {
         check(d->SetDepthStencilSurface(depth)); check(block->Apply()); check(d->SetViewport(&vp));
         return ok;
     }
-    ~State() { Release(block); for (auto*& p : rt) Release(p); Release(depth); }
+    ~State() { if (!borrowed) Release(block); for (auto*& p : rt) Release(p); Release(depth); }
 };
 
 inline bool Inverse(const double m[16], double out[16]) {
@@ -597,24 +699,24 @@ static bool PrepConstants(const float relativeInverse[16], const double origin[3
                 c[16 + row * 4 + col] = float(v);
             }
     }
-    c[32] = 1.0f / float(t.width); c[33] = 1.0f / float(t.height); c[34] = float(t.width); c[35] = float(t.height);
+    c[32] = 1.0f / float(t.renderWidth); c[33] = 1.0f / float(t.renderHeight); c[34] = float(t.renderWidth); c[35] = float(t.renderHeight);
     c[36] = jitterNdc[0]; c[37] = jitterNdc[1];
     c[38] = history ? 1.0f : 0.0f;
     return history;
 }
 
-static bool Quad(IDirect3DDevice9* d) {
+static bool Quad(IDirect3DDevice9* d, UINT qw, UINT qh) {
     struct V { float x, y, z, rhw, u, v; };
-    const float w = float(t.width), h = float(t.height);
+    const float w = float(qw), h = float(qh);
     const V q[] = { {-.5f,-.5f,0,1,0,0}, {w - .5f,-.5f,0,1,1,0}, {-.5f,h - .5f,0,1,0,1}, {w - .5f,h - .5f,0,1,1,1} };
-    D3DVIEWPORT9 vp = { 0, 0, t.width, t.height, 0, 1 };
+    D3DVIEWPORT9 vp = { 0, 0, qw, qh, 0, 1 };
     return SUCCEEDED(d->SetViewport(&vp)) && SUCCEEDED(host.drawUP(d, D3DPT_TRIANGLESTRIP, 2, q, sizeof(V)));
 }
 
 enum class Sent { Ok, Skip, Fault };
 
 // Copy-in (batch 1) and copy-out (batch 2) on DXVK's queue.
-static Sent Submit(uint32_t serial) {
+static Sent Submit(uint32_t serial, bool copyAuxCascade) {
     const uint32_t slot = serial % kSlots;
     if (b.slotSerial[slot]) {
         // A slot still busy means the helper is 4 frames behind: TAA this
@@ -642,11 +744,21 @@ static Sent Submit(uint32_t serial) {
         if (FAILED(t.interop[i]->GetVulkanImageInfo(&d3d9[i], &rest[i], &info)) || !d3d9[i]) { Fault("D3D9 image info unavailable"); return Sent::Fault; }
         if (rest[i] == VK_IMAGE_LAYOUT_UNDEFINED || rest[i] == VK_IMAGE_LAYOUT_PREINITIALIZED) rest[i] = VK_IMAGE_LAYOUT_GENERAL;
     }
+    VkImage auxD3d9 = VK_NULL_HANDLE; VkImageLayout auxRest = VK_IMAGE_LAYOUT_GENERAL;
+    if (copyAuxCascade && t.auxCascadeInterop && t.auxCascadeShared.image) {
+        VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        if (FAILED(t.auxCascadeInterop->GetVulkanImageInfo(&auxD3d9, &auxRest, &info)) || !auxD3d9) copyAuxCascade = false;
+        else if (auxRest == VK_IMAGE_LAYOUT_UNDEFINED || auxRest == VK_IMAGE_LAYOUT_PREINITIALIZED) auxRest = VK_IMAGE_LAYOUT_GENERAL;
+    } else {
+        copyAuxCascade = false;
+    }
     const VkAccessFlags any = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     const uint32_t ext = VK_QUEUE_FAMILY_EXTERNAL, own = b.family, none = VK_QUEUE_FAMILY_IGNORED;
-    VkImageCopy region = {};
-    region.srcSubresource = region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    region.extent = { t.width, t.height, 1 };
+    VkImageCopy inRegion = {}, outRegion = {};
+    inRegion.srcSubresource = inRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    inRegion.extent = { t.renderWidth, t.renderHeight, 1 };
+    outRegion.srcSubresource = outRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    outRegion.extent = { t.width, t.height, 1 };
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
@@ -656,10 +768,22 @@ static Sent Submit(uint32_t serial) {
         ImageBarrier(in, d3d9[i], rest[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, none, none, any, VK_ACCESS_TRANSFER_READ_BIT);
         ImageBarrier(in, t.shared[i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, ext, own, 0, any);
         ImageBarrier(in, t.shared[i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, none, none, any, VK_ACCESS_TRANSFER_WRITE_BIT);
-        vk.vkCmdCopyImage(in, d3d9[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.shared[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        vk.vkCmdCopyImage(in, d3d9[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.shared[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &inRegion);
         ImageBarrier(in, d3d9[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rest[i], none, none, VK_ACCESS_TRANSFER_READ_BIT, any);
         ImageBarrier(in, t.shared[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, none, none, VK_ACCESS_TRANSFER_WRITE_BIT, any);
         ImageBarrier(in, t.shared[i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, own, ext, any, 0);
+    }
+    if (copyAuxCascade) {
+        VkImageCopy auxRegion = {};
+        auxRegion.srcSubresource = auxRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        auxRegion.extent = { 1024, 1024, 1 };
+        ImageBarrier(in, auxD3d9, auxRest, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, none, none, any, VK_ACCESS_TRANSFER_READ_BIT);
+        ImageBarrier(in, t.auxCascadeShared.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, ext, own, 0, any);
+        ImageBarrier(in, t.auxCascadeShared.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, none, none, any, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vk.vkCmdCopyImage(in, auxD3d9, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.auxCascadeShared.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &auxRegion);
+        ImageBarrier(in, auxD3d9, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, auxRest, none, none, VK_ACCESS_TRANSFER_READ_BIT, any);
+        ImageBarrier(in, t.auxCascadeShared.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, none, none, VK_ACCESS_TRANSFER_WRITE_BIT, any);
+        ImageBarrier(in, t.auxCascadeShared.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, own, ext, any, 0);
     }
     vk.vkEndCommandBuffer(in);
 
@@ -668,7 +792,7 @@ static Sent Submit(uint32_t serial) {
     ImageBarrier(out, t.shared[o].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, ext, own, 0, any);
     ImageBarrier(out, t.shared[o].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, none, none, any, VK_ACCESS_TRANSFER_READ_BIT);
     ImageBarrier(out, d3d9[o], rest[o], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, none, none, any, VK_ACCESS_TRANSFER_WRITE_BIT);
-    vk.vkCmdCopyImage(out, t.shared[o].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d3d9[o], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vk.vkCmdCopyImage(out, t.shared[o].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d3d9[o], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &outRegion);
     ImageBarrier(out, d3d9[o], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rest[o], none, none, VK_ACCESS_TRANSFER_WRITE_BIT, any);
     ImageBarrier(out, t.shared[o].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, none, none, VK_ACCESS_TRANSFER_READ_BIT, any);
     ImageBarrier(out, t.shared[o].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, own, ext, any, 0);
@@ -733,7 +857,8 @@ static bool Resolve(IDirect3DDevice9* d, IDirect3DTexture9* depth, const float r
     const bool history = PrepConstants(relativeInverse, origin, consecutive, jitterActive ? jitterNdc : zero, c);
 
     bool ok = true; auto check = [&](HRESULT h) { ok = SUCCEEDED(h) && ok; };
-    check(d->StretchRect(state.rt[0], nullptr, t.surf[WosDlssIpc::kColor], nullptr, D3DTEXF_NONE));
+    const D3DTEXTUREFILTERTYPE colorFilter = (t.renderWidth != t.width || t.renderHeight != t.height) ? D3DTEXF_LINEAR : D3DTEXF_NONE;
+    check(d->StretchRect(state.rt[0], nullptr, t.surf[WosDlssIpc::kColor], nullptr, colorFilter));
     for (UINT i = 0; i < 16; ++i) check(d->SetTexture(i, nullptr));
     check(d->SetDepthStencilSurface(nullptr));
     for (UINT i = 1; i < 4; ++i) check(d->SetRenderTarget(i, nullptr));
@@ -754,14 +879,22 @@ static bool Resolve(IDirect3DDevice9* d, IDirect3DTexture9* depth, const float r
         check(d->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, 0)); check(d->SetSamplerState(s, D3DSAMP_MAXMIPLEVEL, 0));
         check(d->SetSamplerState(s, D3DSAMP_MIPMAPLODBIAS, 0));
     }
-    // 1. Motion and depth.
+    // 1. Motion and depth (+ optional 1024x1024 R32F copy of CascadeAtlas for shadowed 3D Froxels).
     check(d->SetPixelShaderConstantF(0, c, 10));
     check(d->SetRenderTarget(0, t.surf[WosDlssIpc::kMotion]));
     check(d->SetRenderTarget(1, t.surf[WosDlssIpc::kDepth]));
     check(d->SetTexture(0, depth));
     check(host.setPS(d, t.prepPS));
-    if (ok) ok = Quad(d);
-    // Motion and depth leave the framebuffer before the flush, so DXVK ends
+    if (ok) ok = Quad(d, t.renderWidth, t.renderHeight);
+    bool copiedCascade = false;
+    if (ok && froxelStrength > 0.001f && froxelCascadeValid && froxelCascadeAtlas && t.cascadeCopyPS && t.auxCascadeSurf && b.shared->config.auxImageCount > 0) {
+        check(d->SetRenderTarget(1, nullptr));
+        check(d->SetRenderTarget(0, t.auxCascadeSurf));
+        check(d->SetTexture(0, froxelCascadeAtlas));
+        check(host.setPS(d, t.cascadeCopyPS));
+        if (ok && Quad(d, 1024, 1024)) copiedCascade = true;
+    }
+    // Motion, depth, and auxCascade leave the framebuffer before the flush, so DXVK ends
     // the pass and puts them back in their resting layout for our copies.
     check(d->SetRenderTarget(0, state.rt[0]));
     check(d->SetRenderTarget(1, nullptr));
@@ -774,7 +907,7 @@ static bool Resolve(IDirect3DDevice9* d, IDirect3DTexture9* depth, const float r
     const float frameMs = lastFrameTime.QuadPart ? float(double(now.QuadPart - lastFrameTime.QuadPart) * 1000.0 / double(freq.QuadPart)) : 16.7f;
     lastFrameTime = now;
     const uint32_t serial = b.serial + 1;
-    const Sent sent = Submit(serial);
+    const Sent sent = Submit(serial, copiedCascade);
     if (sent != Sent::Ok) {
         state.Restore(); historyValid = false;
         if (sent == Sent::Skip) { ++skipped; status = "DLAA: helper behind; TAA this frame"; }
@@ -783,11 +916,34 @@ static bool Resolve(IDirect3DDevice9* d, IDirect3DTexture9* depth, const float r
     WosDlssIpc::Frame& f = b.shared->ring[serial % WosDlssIpc::kRing];
     f.serial = serial; f.generation = t.generation;
     f.inputReady = WosDlssIpc::InputValue(serial); f.outputReady = WosDlssIpc::OutputValue(serial);
-    f.jitterX = jitterActive ? jitterSign[0] * jitterPixel[0] : 0.0f;
-    f.jitterY = jitterActive ? jitterSign[1] * jitterPixel[1] : 0.0f;
-    f.mvScaleX = motionSign[0] * float(t.width); f.mvScaleY = motionSign[1] * float(t.height);
+    const float rxScale = float(t.renderWidth) / float(t.width);
+    const float ryScale = float(t.renderHeight) / float(t.height);
+    f.jitterX = jitterActive ? jitterSign[0] * jitterPixel[0] * rxScale : 0.0f;
+    f.jitterY = jitterActive ? jitterSign[1] * jitterPixel[1] * ryScale : 0.0f;
+    f.mvScaleX = motionSign[0] * float(t.renderWidth); f.mvScaleY = motionSign[1] * float(t.renderHeight);
     f.frameMs = (std::min)(frameMs, 250.0f);
     f.reset = history ? 0u : 1u;
+    f.casStrength = (std::max)(0.0f, (std::min)(casStrength, 1.0f));
+    f.frameFlags = copiedCascade ? 1u : 0u;
+    std::memcpy(f.inverseVP, relativeInverse, sizeof(f.inverseVP));
+    std::memcpy(f.prevVP, c + 16, sizeof(f.prevVP));
+    f.sunDir[0] = froxelSunDir[0]; f.sunDir[1] = froxelSunDir[1]; f.sunDir[2] = froxelSunDir[2]; f.sunDir[3] = float(frameNumber % 4096u);
+    f.sunColor[0] = froxelSunColor[0]; f.sunColor[1] = froxelSunColor[1]; f.sunColor[2] = froxelSunColor[2]; f.sunColor[3] = froxelAnisotropy;
+    f.fogParams[0] = froxelDensity; f.fogParams[1] = froxelHeightFalloff; f.fogParams[2] = float(origin[1] - double(froxelBaseHeight)); f.fogParams[3] = froxelMaxDistance;
+    f.fogColor[0] = froxelFogColor[0]; f.fogColor[1] = froxelFogColor[1]; f.fogColor[2] = froxelFogColor[2]; f.fogColor[3] = (std::max)(0.0f, (std::min)(froxelStrength, 1.0f));
+    if (copiedCascade) {
+        std::memcpy(f.cascadeRows, froxelCascadeRows, sizeof(f.cascadeRows));
+        std::memcpy(f.cascadeRange, froxelCascadeRange, sizeof(f.cascadeRange));
+        std::memcpy(f.shadowParams, froxelShadowParams, sizeof(f.shadowParams));
+    } else {
+        std::memset(f.cascadeRows, 0, sizeof(f.cascadeRows));
+        std::memset(f.cascadeRange, 0, sizeof(f.cascadeRange));
+        std::memset(f.shadowParams, 0, sizeof(f.shadowParams));
+    }
+    f.postParams[0] = (std::max)(0.0f, (std::min)(bloomStrength, 2.0f));
+    f.postParams[1] = (std::max)(0.2f, (std::min)(bloomThreshold, 4.0f));
+    f.postParams[2] = history ? (std::max)(0.05f, (std::min)(froxelTemporalWeight, 1.0f)) : 1.0f;
+    f.postParams[3] = 0.0f;
     if (!history) ++resets;
     MemoryBarrier();
     b.shared->framesWritten = serial;
@@ -799,7 +955,7 @@ static bool Resolve(IDirect3DDevice9* d, IDirect3DTexture9* depth, const float r
     check(d->SetTexture(0, t.tex[WosDlssIpc::kOutput])); check(d->SetTexture(1, t.tex[WosDlssIpc::kColor])); check(d->SetTexture(2, t.tex[WosDlssIpc::kMotion]));
     check(d->SetPixelShaderConstantF(0, view, 1));
     check(host.setPS(d, t.presentPS));
-    if (ok) ok = Quad(d);
+    if (ok) ok = Quad(d, t.width, t.height);
     const bool restored = state.Restore();
     if (!ok || !restored) { historyValid = false; ++failures; if (!restored) return Fault("device state restore failed"); status = "DLAA present failed"; return false; }
 

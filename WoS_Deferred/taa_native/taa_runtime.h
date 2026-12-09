@@ -230,10 +230,9 @@ struct State {
         for (UINT i = 0; i < 4; ++i) { HRESULT hr = d->GetRenderTarget(i, &rt[i]); if (FAILED(hr) && (i == 0 || hr != D3DERR_NOTFOUND)) return; }
         HRESULT hr = d->GetDepthStencilSurface(&depth); if (FAILED(hr) && hr != D3DERR_NOTFOUND) return;
         if (FAILED(d->GetViewport(&vp))) return;
-        if (r.owner == d && r.stateBlock) { block = r.stateBlock; borrowed = true; }
-        else if (r.owner == d && SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &r.stateBlock))) { block = r.stateBlock; borrowed = true; }
-        else if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &block))) return;
-        valid = SUCCEEDED(block->Capture());
+        if (r.owner == d && r.stateBlock) { block = r.stateBlock; borrowed = true; valid = SUCCEEDED(block->Capture()); }
+        else if (r.owner == d && SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &r.stateBlock))) { block = r.stateBlock; borrowed = true; valid = true; }
+        else if (SUCCEEDED(d->CreateStateBlock(D3DSBT_ALL, &block))) { valid = true; }
     }
     bool Restore() {
         bool ok = true; auto check = [&](HRESULT h) { ok = SUCCEEDED(h) && ok; };

@@ -167,6 +167,18 @@ static bool ReadFraction(uintptr_t obj, float* out) {
     __try { *out = *reinterpret_cast<float*>(obj + 0xC4); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+static bool ReadLiveClock(unsigned* outSeconds, float* outFraction, int* outSwap) {
+    const uintptr_t obj = GameObject();
+    if (!obj) return false;
+    __try {
+        *outSeconds = *reinterpret_cast<unsigned*>(obj + 0xBC);
+        float frac = *reinterpret_cast<float*>(obj + 0xC4);
+        *outFraction = (std::isfinite(frac) && frac >= 0.0f && frac < 1.0f) ? frac : 0.0f;
+        *outSwap = *reinterpret_cast<int*>(obj + 0x290);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 static bool Same(const float a[3], const float b[3]) {
     return std::fabs(a[0] - b[0]) < 1e-6f && std::fabs(a[1] - b[1]) < 1e-6f && std::fabs(a[2] - b[2]) < 1e-6f;
 }
@@ -209,8 +221,14 @@ static uint32_t CurrentScene() {
 // after the 18:00 swap. Nothing is written while a swap is in progress.
 // Slots keep only per-object bookkeeping; their pointers are compared, never
 // followed. Cheap: one read per draw unless the scene changed.
-static float sunHours = 12.0f;             // set by Update from the clock
+static float sunHours = 12.0f;             // set by Update / SunEvalHook from the clock
 static unsigned sunCountThisFrame = 0;
+static float sunBestScore = 0.0f;
+static bool sunValid = false;
+static bool shadowPatched = false, shadowPatchFailed = false;
+static bool shadowCutoffPatched = false, shadowCutoffFailed = false;
+static unsigned long shadowCalls = 0;
+static float shadowBase[3] = {}, shadowNow[3] = {};
 
 static SunSlot& SlotFor(uint32_t sun) {
     for (auto& s : sunSlots) if (s.object == sun) return s;
@@ -222,6 +240,10 @@ static SunSlot& SlotFor(uint32_t sun) {
 }
 
 static void ObserveDraw() {
+    // When SunEvalHook (0x007D6EDA) is active, sun+0x50 and sun+0x70 are already
+    // rotated right after FUN_007C33F0 populates them, before shadow cameras build.
+    // Running ObserveDraw as well would treat our rotated vector as a new base.
+    if (shadowPatched) return;
     const bool on = enabled && moveSun;
     bool anyWritten = false;
     for (const auto& s : sunSlots) anyWritten |= s.writtenValid;
@@ -252,62 +274,163 @@ static void ObserveDraw() {
     SunArc(slot.base, sunHours, now);
     if (WriteVec3(sun + 0x50, now)) { std::memcpy(slot.written, now, 12); slot.writtenValid = true; }
     slot.lastFrame = sunFrame;
-    if (!sunCountThisFrame) { sunObject = sun; std::memcpy(sunBase, slot.base, 12); std::memcpy(sunNow, now, 12); }
+    if (!sunCountThisFrame) {
+        sunObject = sun;
+        std::memcpy(sunBase, slot.base, 12);
+        std::memcpy(sunNow, now, 12);
+        sunValid = true;
+    }
     ++sunCountThisFrame;
+    if (!sunCount) sunCount = 1;
 }
 
 // ------------------------------------------------------------ shadow camera
-// The sun light turns with sun+0x50, but shadows did not move (2026-10-05):
-// cascades take their orientation from the native orthographic shadow camera,
-// which FUN_007D3D30 places at camera + dir * distance, dir coming from an
-// environment track sampled by FUN_007C0640 (cdecl: out float4*, keys, count, t).
-// Both of its calls there (0x007D3ED1, 0x007D419D) are redirected here: the
-// track value is taken as the noon key and turned on the same arc as the sun.
-typedef void* (__cdecl* TrackFn)(float* out, void* keys, int count, float t);
-static const TrackFn kTrackSample = reinterpret_cast<TrackFn>(0x007C0640);
-static const uintptr_t kShadowCalls[2] = { 0x007D3ED1, 0x007D419D };
-static const unsigned char kShadowCallOriginal[2][5] = { {0xE8, 0x6A, 0xC7, 0xFE, 0xFF}, {0xE8, 0x9E, 0xC4, 0xFE, 0xFF} };
-static bool shadowPatched = false, shadowPatchFailed = false;
-static unsigned long shadowCalls = 0;
-static float shadowBase[3] = {}, shadowNow[3] = {};
+// Native frame order (FUN_00783800):
+//   1. FUN_0096F950 (render_shadows0/1) -> FUN_00968FB0 -> FUN_007D75C0
+//      -> FUN_007D6D60 allocates a fresh 0x120-byte sun object in the per-frame
+//      scratch arena (0x00588C40) and calls FUN_007C33F0 (single caller 0x007D6EDA)
+//      to populate sun+0x40 (sun colour), sun+0x50 (sun dir), sun+0x60 (moon colour),
+//      sun+0x70 (moon dir).
+//   2. FUN_00968FB0 immediately reads sun+0x50 (or sun+0x70 when sun is off) and
+//      rejects any light with |dir.y| < 0.25 (14.5 deg, loaded from 0x00BE9090 at
+//      0x009690DD). FUN_0096F950 then builds both native shadow cameras (nearScene,
+//      farScene), and FUN_009797D0 -> FUN_00978000 collects casters along that dir.
+//   3. Only later do D3D9 draws run.
+//
+// Hooking the single FUN_007C33F0 call site (0x007D6EDA) rotates sun+0x50 and
+// sun+0x70 BEFORE shadow cameras, caster culling, and draws all read them, so
+// native shadows, fallback/baked-directional draws, cascades, volumetrics and
+// sky lighting all move together in lockstep. Lowering the 0.25f cutoff at
+// 0x009690DD to 0.05f keeps shadows alive down to minElevation (6 deg, sin=0.105).
+static float kShadowMinYValue = 0.05f;
+static const uintptr_t kSunEvalCall = 0x007D6EDA;
+static const unsigned char kSunEvalOriginal[5] = { 0xE8, 0x11, 0xC5, 0xFE, 0xFF };
+static const uintptr_t kShadowMinYInstr = 0x009690DD;
+static const unsigned char kShadowMinYOriginal[8] = { 0xF3, 0x0F, 0x10, 0x0D, 0x90, 0x90, 0xBE, 0x00 };
 
-static void* __cdecl ShadowTrackHook(float* out, void* keys, int count, float t) {
-    void* result = kTrackSample(out, keys, count, t);
+static void OnSunEvaluated(uint32_t sun) {
     ++shadowCalls;
-    if (enabled && moveSun && clockValid && out && std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2])) {
-        const float base[3] = { out[0], out[1], out[2] };
-        SunArc(base, sunHours, out);
-        std::memcpy(shadowBase, base, 12);
-        std::memcpy(shadowNow, out, 12);
+    if (!enabled || !moveSun || sun < 0x10000) return;
+    unsigned curSec = 0;
+    float curFrac = 0.0f;
+    int curSwap = 0;
+    if (!ReadLiveClock(&curSec, &curFrac, &curSwap) || curSwap != 0) return;
+    const float hours = (float(curSec % 86400) + curFrac) / 3600.0f;
+    sunHours = hours;
+
+    float baseSun[3] = {}, baseMoon[3] = {}, sunCol[3] = {}, moonCol[3] = {};
+    const bool readSun = ReadVec3(sun + 0x50, baseSun);
+    const bool readMoon = ReadVec3(sun + 0x70, baseMoon);
+    const bool readSunCol = ReadVec3(sun + 0x40, sunCol);
+    const bool readMoonCol = ReadVec3(sun + 0x60, moonCol);
+
+    float nowSun[3] = {}, nowMoon[3] = {};
+    bool haveSun = false, haveMoon = false;
+    if (readSun && (baseSun[0] * baseSun[0] + baseSun[1] * baseSun[1] + baseSun[2] * baseSun[2]) > 1e-12f) {
+        SunArc(baseSun, hours, nowSun);
+        if (WriteVec3(sun + 0x50, nowSun)) haveSun = true;
     }
-    return result;
+    if (haveSun) {
+        // Keep moon shadow direction aligned with the same 12h-shifted sky arc as sun+0x50
+        // (FUN_007B5290 always uploads sun+0x50 for shaders, while FUN_00968FB0 reads sun+0x70 at night).
+        const float moonArc[3] = {
+            nowSun[1] >= 0.0f ? nowSun[0] : -nowSun[0],
+            nowSun[1] >= 0.0f ? nowSun[1] : -nowSun[1],
+            nowSun[1] >= 0.0f ? nowSun[2] : -nowSun[2]
+        };
+        if (WriteVec3(sun + 0x70, moonArc)) {
+            std::memcpy(nowMoon, moonArc, 12);
+            haveMoon = true;
+        }
+    } else if (readMoon && (baseMoon[0] * baseMoon[0] + baseMoon[1] * baseMoon[1] + baseMoon[2] * baseMoon[2]) > 1e-12f) {
+        const float mUp[3] = {
+            baseMoon[1] >= 0.0f ? baseMoon[0] : -baseMoon[0],
+            baseMoon[1] >= 0.0f ? baseMoon[1] : -baseMoon[1],
+            baseMoon[1] >= 0.0f ? baseMoon[2] : -baseMoon[2]
+        };
+        SunArc(mUp, hours, nowMoon);
+        if (WriteVec3(sun + 0x70, nowMoon)) haveMoon = true;
+    }
+    if (!haveSun && !haveMoon) return;
+
+    const float sunCol2 = readSunCol ? (sunCol[0] * sunCol[0] + sunCol[1] * sunCol[1] + sunCol[2] * sunCol[2]) : 0.0f;
+    const float moonCol2 = readMoonCol ? (moonCol[0] * moonCol[0] + moonCol[1] * moonCol[1] + moonCol[2] * moonCol[2]) : 0.0f;
+    const float score = (haveSun && sunCol2 > 0.0f) ? sunCol2 : ((haveMoon && moonCol2 > 0.0f) ? moonCol2 : 0.0f);
+    // Ignore secondary/dummy environments with zero light colour (which default to
+    // native [0,1,0] and would otherwise clobber sunNow and misalign cascade shadows
+    // against the lit sun/moon). Strict '>' keeps the first brightest match (player's region).
+    if (score > 0.0f) {
+        if (score > sunBestScore) {
+            const float* activeNow = (haveSun && sunCol2 > 0.0f && nowSun[1] > 0.0f) ? nowSun : nowMoon;
+            const float* activeBase = (haveSun && sunCol2 > 0.0f) ? baseSun : baseMoon;
+            sunBestScore = score;
+            sunObject = sun;
+            std::memcpy(sunBase, activeBase, 12);
+            std::memcpy(sunNow, activeNow, 12);
+            std::memcpy(shadowBase, activeBase, 12);
+            std::memcpy(shadowNow, activeNow, 12);
+            sunValid = true;
+        }
+        ++sunCountThisFrame;
+        if (!sunCount) sunCount = 1;
+    }
+}
+
+#if defined(_M_IX86)
+typedef void (__thiscall* SunEvalFn)(void* self, void* sun);
+static const SunEvalFn kSunEval = reinterpret_cast<SunEvalFn>(0x007C33F0);
+
+static void __fastcall SunEvalHook(void* self, void* /*edx*/, void* sun) {
+    kSunEval(self, sun);
+    OnSunEvaluated(reinterpret_cast<uint32_t>(sun));
+}
+
+static void SetShadowCutoffPatched(bool on) {
+    if (on == shadowCutoffPatched || (on && shadowCutoffFailed)) return;
+    unsigned char patchedBytes[8];
+    std::memcpy(patchedBytes, kShadowMinYOriginal, 8);
+    const uint32_t addr = reinterpret_cast<uint32_t>(&kShadowMinYValue);
+    std::memcpy(patchedBytes + 4, &addr, 4);
+    if (!Matches(kShadowMinYInstr, on ? kShadowMinYOriginal : patchedBytes, 8)) {
+        shadowCutoffFailed = true;
+        return;
+    }
+    WriteCode(kShadowMinYInstr + 4, (on ? patchedBytes : kShadowMinYOriginal) + 4, 4);
+    shadowCutoffPatched = on;
 }
 
 static void SetShadowPatched(bool on) {
+    SetShadowCutoffPatched(on);
     if (on == shadowPatched || (on && shadowPatchFailed)) return;
-    unsigned char patchedBytes[2][5];
-    for (int i = 0; i < 2; ++i) {
-        patchedBytes[i][0] = 0xE8;
-        const int32_t rel = int32_t(reinterpret_cast<uintptr_t>(&ShadowTrackHook) - (kShadowCalls[i] + 5));
-        std::memcpy(patchedBytes[i] + 1, &rel, 4);
+    unsigned char patchedBytes[5];
+    patchedBytes[0] = 0xE8;
+    const int32_t rel = int32_t(reinterpret_cast<uintptr_t>(&SunEvalHook) - (kSunEvalCall + 5));
+    std::memcpy(patchedBytes + 1, &rel, 4);
+    if (!Matches(kSunEvalCall, on ? kSunEvalOriginal : patchedBytes, 5)) {
+        shadowPatchFailed = true;
+        return;
     }
-    for (int i = 0; i < 2; ++i)
-        if (!Matches(kShadowCalls[i], on ? kShadowCallOriginal[i] : patchedBytes[i], 5)) {
-            shadowPatchFailed = true;
-            return;
-        }
-    for (int i = 0; i < 2; ++i) WriteCode(kShadowCalls[i], on ? patchedBytes[i] : kShadowCallOriginal[i], 5);
+    WriteCode(kSunEvalCall, on ? patchedBytes : kSunEvalOriginal, 5);
     shadowPatched = on;
 }
+#else
+static void SetShadowPatched(bool /*on*/) {}
+#endif
 
 // Toward-the-sun (or moon) unit vector for the cascade orientation
 // (WosCascadeProbe::sunToward). False while the sun path is off or unseen.
 static bool SunToward(double out[3]) {
-    if (!enabled || !moveSun || !sunCount) return false;
-    const double l = std::sqrt(double(sunNow[0]) * sunNow[0] + double(sunNow[1]) * sunNow[1] + double(sunNow[2]) * sunNow[2]);
+    if (!enabled || !moveSun || (!sunCount && !sunValid)) return false;
+    float dir[3] = { sunNow[0], sunNow[1], sunNow[2] };
+    // Hold the arc smoothly across brief TOD pack swaps instead of snapping to noon.
+    if (swapState != 0 && sunValid &&
+        (sunBase[0] * sunBase[0] + sunBase[1] * sunBase[1] + sunBase[2] * sunBase[2]) > 1e-12f) {
+        SunArc(sunBase, sunHours, dir);
+    }
+    const double l = std::sqrt(double(dir[0]) * dir[0] + double(dir[1]) * dir[1] + double(dir[2]) * dir[2]);
     if (!(l > 1e-6) || !std::isfinite(l)) return false;
-    const double s = sunNow[1] >= 0.0f ? 1.0 / l : -1.0 / l;
-    for (int i = 0; i < 3; ++i) out[i] = sunNow[i] * s;
+    const double s = dir[1] >= 0.0f ? 1.0 / l : -1.0 / l;
+    for (int i = 0; i < 3; ++i) out[i] = dir[i] * s;
     return true;
 }
 
@@ -317,12 +440,21 @@ static void MoveSun() {
     float fraction = 0.0f;
     if (obj && ReadFraction(obj, &fraction) && fraction >= 0.0f && fraction < 1.0f) clockFraction = fraction;
     sunHours = (float(seconds % 86400) + clockFraction) / 3600.0f;
-    sunCount = sunCountThisFrame;
-    sunCountThisFrame = 0;
-    SetShadowPatched(false);   // that track is vertical and is not the shadow direction (see cascade_probe.h OrientToSun)
-    if (!enabled || !moveSun) sunStatus = "Sun path off";
-    else if (swapState != 0) sunStatus = "Sun path paused: TOD pack swap";
-    else sunStatus = sunCount ? "Sun path moving" : "Sun path: no sun object seen in draws";
+    const bool want = enabled && moveSun;
+    SetShadowPatched(want);
+    if (!want) {
+        sunCount = 0;
+        sunCountThisFrame = 0;
+        sunBestScore = 0.0f;
+        sunValid = false;
+        sunStatus = "Sun path off";
+    } else {
+        sunCount = sunCountThisFrame;
+        sunCountThisFrame = 0;
+        sunBestScore = 0.0f;
+        if (swapState != 0) sunStatus = "Sun path paused: TOD pack swap";
+        else sunStatus = (sunCount || sunValid) ? "Sun path moving" : "Sun path: waiting for sun evaluator";
+    }
     lastScene = 0;   // resolve again next frame
     ++sunFrame;
 }
@@ -340,7 +472,8 @@ static void Update() {
         WriteInt(obj + 0xC8, originalRate);
     }
     if (pendingSetSeconds >= 0) {
-        WriteInt(obj + 0xBC, pendingSetSeconds % 86400);
+        const unsigned targetSec = unsigned(pendingSetSeconds % 86400);
+        if (WriteInt(obj + 0xBC, int(targetSec))) seconds = targetSec;
         pendingSetSeconds = -1;
     }
     if (!patchFailed) status = enabled ? "Day cycle running" : "Day cycle off (native frozen clock)";

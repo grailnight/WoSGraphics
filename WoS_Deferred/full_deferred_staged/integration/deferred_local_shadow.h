@@ -1,5 +1,5 @@
 #pragma once
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_lights.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_lights.h"
 // Two complete point-light cubemaps in a 3 x 4 INTZ atlas. Light identities
 // are world positions + ranges, never per-material indices. The previous
 // frame discovers lights; current-frame native shadow geometry fills all faces.
@@ -81,7 +81,7 @@ static bool Same(const Light&a,const Light&b){
 // Merging below is idempotent (max of score and colour, dedupe by position),
 // so a set identical to one merged earlier this frame changes nothing. Most
 // draws repeat one of the last few sets; the ring is cleared every frame.
-struct RecentSet {unsigned n=0;double origin[3]={};float texels[64]={};};
+struct RecentSet {unsigned n=0;double origin[3]={};float texels[112]={};};
 static RecentSet recentSets[4];static unsigned recentCount=0,recentNext=0;
 static unsigned long long observeCalls=0,observeRepeats=0;
 static bool RepeatedSet(const float*texels,unsigned n,const double origin[3]){
@@ -95,7 +95,7 @@ static void RememberSet(const float*texels,unsigned n,const double origin[3]){
 }
 static void Observe(const WosDeferredLights::LightSet&set,const double origin[3]){
     if(!enabled&&!collectForShafts)return;
-    unsigned n=unsigned(set.texels[3]);if(n>8)return;
+    unsigned n=unsigned(set.texels[3]);if(n>14)return;
     ++observeCalls;
     if(RepeatedSet(set.texels.data()+8,n,origin)){++observeRepeats;return;}
     RememberSet(set.texels.data()+8,n,origin);
@@ -152,7 +152,7 @@ static const float axes[6][9]={
 };
 static Matrix FaceMatrix(const Light&l,unsigned face){
     Matrix m={};const float*a=axes[face];
-    double nearZ=.05,farZ=(std::min)(double(l.range),500.0),q=farZ/(farZ-nearZ);
+    double nearZ=.55,farZ=(std::min)(double(l.range),500.0),q=farZ/(farZ-nearZ);
     for(int row=0;row<3;++row){m.v[row*4]=a[row];m.v[row*4+1]=a[3+row];m.v[row*4+2]=float(a[6+row]*q);m.v[row*4+3]=a[6+row];}
     for(int j=0;j<3;++j){m.v[12]-=float(l.p[j]*a[j]);m.v[13]-=float(l.p[j]*a[3+j]);m.v[14]-=float(l.p[j]*a[6+j]*q);m.v[15]-=float(l.p[j]*a[6+j]);}
     m.v[14]-=float(nearZ*q);return m;
@@ -312,7 +312,7 @@ static void Remember(StaticSlot&slot,const DrawKey&key,const Matrix&world){
 static void Bind(IDirect3DDevice9*d,const double origin[3]){
     const bool layered=valid&&StaticUsable();
     float params[4]={valid&&enabled?float(count):0.f,float(tile),emitterRadius,strength};
-    float tune[4]={bias,normalBias,.05f,layered?1.f:0.f};float positions[8]={};
+    float tune[4]={bias,normalBias,.55f,layered?1.f:0.f};float positions[8]={};
     for(unsigned i=0;i<count;++i){for(int j=0;j<3;++j)positions[i*4+j]=float(lights[i].p[j]-origin[j]);positions[i*4+3]=1.f/lights[i].range;}
     bool ok=SUCCEEDED(d->SetPixelShaderConstantF(36,params,1))&&SUCCEEDED(d->SetPixelShaderConstantF(37,tune,1))&&SUCCEEDED(d->SetPixelShaderConstantF(38,positions,2));
     ok=SUCCEEDED(d->SetTexture(9,valid?atlas:nullptr))&&ok;

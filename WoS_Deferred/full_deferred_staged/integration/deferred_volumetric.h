@@ -13,8 +13,8 @@
 // off. Nothing else in the frame is touched, so a failure leaves the original
 // image rather than a half-lit one; the counters below say which failure it
 // was, and the feature disables itself for the session after a restore fault.
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_cascade_shadow.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/full_deferred_staged/integration/deferred_local_shadow.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_cascade_shadow.h"
+#include "WoS_Deferred/full_deferred_staged/integration/deferred_local_shadow.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -36,6 +36,22 @@ static bool fogHeightEnabled=false;
 static float fogBaseHeight=0.f, fogHeightFalloff=.012f;
 static float fogDensity=.0008f, fogStart=20.f, fogDistance=600.f;
 static float fogColour[3]={.25f,.32f,.40f}; // linear HDR ambient in-scattering
+static float skyFog[3]={.25f,.32f,.40f}, skyHorizon[3]={.25f,.32f,.40f}, skyZenith[3]={.10f,.18f,.35f};
+static bool skyPaletteValid=false;
+static float skyNight=0.f; // 0 = bright day/sunset, 1 = deep night (from live sky zenith)
+static void UpdateSkyPalette(bool valid,const float fog[3],const float horizon[3],const float zenith[3]){
+    skyPaletteValid=valid;
+    if(!valid){skyNight=0.f;return;}
+    for(int i=0;i<3;++i){
+        skyFog[i]=(std::max)(fog[i],0.f);
+        skyHorizon[i]=(std::max)(horizon[i],0.f);
+        skyZenith[i]=(std::max)(zenith[i],0.f);
+    }
+    const float zLuma=skyZenith[0]*.2126f+skyZenith[1]*.7152f+skyZenith[2]*.0722f;
+    // Smooth dusk -> midnight ramp driven by real sky zenith luminance (preserves golden sunset!).
+    const float t=(std::min)((std::max)((.18f-zLuma)/(.18f-.045f),0.f),1.f);
+    skyNight=t*t*(3.f-2.f*t);
+}
 static int debugView=0;              // 0 normal, 1 shafts alone
 
 // Light shafts of local point lights, marched in the same half-resolution
@@ -78,8 +94,17 @@ static std::string directory;        // asset folder, set by the host at load
 static IDirect3DDevice9* device=nullptr;
 static IDirect3DTexture9* marchTexture=nullptr;
 static IDirect3DSurface9* marchSurface=nullptr;
+static IDirect3DTexture9* historyTexture[2]={};
+static IDirect3DSurface9* historySurface[2]={};
+static IDirect3DTexture9* resolvedMarchTexture=nullptr;
 static IDirect3DPixelShader9* marchShader=nullptr;
+static IDirect3DPixelShader9* temporalShader=nullptr;
 static IDirect3DPixelShader9* compositeShader=nullptr;
+static unsigned historyIndex=0,temporalFrameNumber=0;
+static bool historyLatched=false;
+static float prevRelativeInverse[16]={};
+static double prevOrigin[3]={};
+static uint32_t prevScene=0;
 static unsigned width=0,height=0,marchWidth=0,marchHeight=0;
 static bool loadAttempted=false,faulted=false;
 static unsigned frames=0,lastFrames=0,failures=0,noCascade=0,noSun=0,restoreFailures=0;
@@ -89,10 +114,12 @@ static bool skyGlowReady=false;      // this frame's march holds lamp glow
 template<class T> static void ReleasePointer(T*& p){if(p){p->Release();p=nullptr;}}
 static void ReleaseTargets(){
     ReleasePointer(marchSurface);ReleasePointer(marchTexture);
+    for(unsigned i=0;i<2;++i){ReleasePointer(historySurface[i]);ReleasePointer(historyTexture[i]);}
+    resolvedMarchTexture=nullptr;historyLatched=false;
     width=height=marchWidth=marchHeight=0;
 }
 static void Reset(){
-    ReleaseTargets();ReleasePointer(marchShader);ReleasePointer(compositeShader);
+    ReleaseTargets();ReleasePointer(marchShader);ReleasePointer(temporalShader);ReleasePointer(compositeShader);
     ReleasePointer(device);loadAttempted=false;faulted=false;
     frames=lastFrames=failures=noCascade=noSun=restoreFailures=0;
     shaftCount=shaftShadowed=shaftObserved=lastShaftCount=lastShaftShadowed=lastShaftObserved=localFrames=lastLocalFrames=0;
@@ -127,6 +154,8 @@ static bool Load(IDirect3DDevice9* d){
         ReleasePointer(marchShader);ReleasePointer(compositeShader);
         status="Volumetric shaders unavailable";return false;
     }
+    // Optional temporal reprojection shader; missing file falls back to raw march.
+    if(!create("deferred_volumetric_temporal.cso",temporalShader))ReleasePointer(temporalShader);
     device=d;d->AddRef();return true;
 }
 static bool Targets(IDirect3DDevice9* d,unsigned w,unsigned h){
@@ -137,6 +166,15 @@ static bool Targets(IDirect3DDevice9* d,unsigned w,unsigned h){
                                                D3DPOOL_DEFAULT,&marchTexture,nullptr));
     if(ok)ok=SUCCEEDED(marchTexture->GetSurfaceLevel(0,&marchSurface));
     if(!ok){ReleaseTargets();status="Volumetric target allocation failed";return false;}
+    if(temporalShader){
+        bool hok=true;
+        for(unsigned i=0;i<2&&hok;++i)
+            hok=SUCCEEDED(d->CreateTexture(mw,mh,1,D3DUSAGE_RENDERTARGET,D3DFMT_A16B16G16R16F,
+                                           D3DPOOL_DEFAULT,&historyTexture[i],nullptr))
+              &&SUCCEEDED(historyTexture[i]->GetSurfaceLevel(0,&historySurface[i]));
+        if(!hok)for(unsigned i=0;i<2;++i){ReleasePointer(historySurface[i]);ReleasePointer(historyTexture[i]);}
+        historyLatched=false;
+    }
     width=w;height=h;marchWidth=mw;marchHeight=mh;return true;
 }
 // Pick the sun for this frame out of the light table the deferred runtime has
@@ -204,6 +242,10 @@ static void SelectLights(const double origin[3],const float inverse[16]){
         double rel[3],dist2=0;
         for(int j=0;j<3;++j){rel[j]=l.p[j]-origin[j];dist2+=rel[j]*rel[j];s.p[j]=l.p[j];s.colour[j]=l.colour[j];}
         {const float gain=WosNightLamps::ShaftGain(l.p);for(int j=0;j<3;++j)s.colour[j]*=gain;}
+        // Soft-shoulder extreme native point lights (e.g. rgb=5.0 neon signs) so they form
+        // crisp cinematic halos instead of blinding multi-story fog bombs.
+        {const float p=(std::max)(s.colour[0],(std::max)(s.colour[1],s.colour[2]));
+         if(p>0.f){const float compress=1.f/(1.f+p*.48f);for(int j=0;j<3;++j)s.colour[j]*=compress;}}
         const double dist=std::sqrt(dist2);
         s.radius=(std::min)(l.range*localRadiusScale,60.f);
         if(!(s.radius>.05f)||!std::isfinite(dist)||dist-s.radius>localMaxDistance)continue;
@@ -288,14 +330,29 @@ static bool Render(IDirect3DDevice9* d,IDirect3DTexture9* hdr,IDirect3DTexture9*
         // Zero sun steps is the shader's "no sun" case: the cascade registers
         // are not bound then and must not be read.
         const float sun[4]={sunDirection[0],sunDirection[1],sunDirection[2],bound?float(steps):0.f};
-        const float scatter[4]={sunColour[0],sunColour[1],sunColour[2],density};
+        const float shaftNightScale=1.f-skyNight*.55f;
+        const float scatter[4]={sunColour[0]*shaftNightScale,sunColour[1]*shaftNightScale,sunColour[2]*shaftNightScale,density};
         const float composite[4]={float(marchWidth),float(marchHeight),strength,rejection};
         check(d->SetPixelShaderConstantF(28,sun,1));
         check(d->SetPixelShaderConstantF(29,scatter,1));
         check(d->SetPixelShaderConstantF(30,march,1));
         check(d->SetPixelShaderConstantF(31,composite,1));
-        const float fog[4]={fogEnabled?fogDensity:0.f,fogStart,fogDistance,float(frames%64u)};
-        const float fogAmbient[4]={fogColour[0],fogColour[1],fogColour[2],0.f};
+        const float fog[4]={fogEnabled?fogDensity:0.f,fogStart,fogDistance,float(temporalFrameNumber%64u)};
+        // Harmonize atmospheric fog with live sky palette & night depth so midnight
+        // streets fade into dark NYC indigo instead of static daytime blue [0.58,0.64,0.74].
+        float dynFog[3]={fogColour[0],fogColour[1],fogColour[2]};
+        if(skyPaletteValid){
+            const float nightTint[3]={.016f,.024f,.048f};
+            for(int j=0;j<3;++j){
+                const float skyMix=skyFog[j]*.45f+skyHorizon[j]*.40f+skyZenith[j]*.15f;
+                const float dayFog=fogColour[j]*.45f+skyMix*.55f;
+                dynFog[j]=dayFog*(1.f-skyNight)+((std::min)(skyMix*.35f,.06f)+nightTint[j])*skyNight;
+            }
+        }else if(skyNight>0.f){
+            const float s=1.f-skyNight*.92f;
+            for(int j=0;j<3;++j)dynFog[j]*=s;
+        }
+        const float fogAmbient[4]={dynFog[0],dynFog[1],dynFog[2],0.f};
         check(d->SetPixelShaderConstantF(32,fog,1));
         check(d->SetPixelShaderConstantF(33,fogAmbient,1));
         const float fogHeight[4]={float(origin[1]-double(fogBaseHeight)),fogHeightEnabled?fogHeightFalloff:0.f,0.f,0.f};
@@ -328,7 +385,51 @@ static bool Render(IDirect3DDevice9* d,IDirect3DTexture9* hdr,IDirect3DTexture9*
         check(d->SetPixelShader(marchShader));
         if(ok)ok=WosIndirect::Quad(d,marchWidth,marchHeight);
         check(d->SetTexture(9,nullptr));check(d->SetTexture(10,nullptr));
-        check(d->SetTexture(0,marchTexture));
+        IDirect3DTexture9* compositeInput=marchTexture;
+        if(ok&&temporalShader&&historyTexture[0]&&historyTexture[1]&&historySurface[0]&&historySurface[1]){
+            double delta[3]={origin[0]-prevOrigin[0],origin[1]-prevOrigin[1],origin[2]-prevOrigin[2]};
+            bool valid=historyLatched&&prevScene==scene
+                     &&(delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2]<32.*32.);
+            float prevVP[16]={};
+            if(valid){
+                WosShadowTransform::Matrix4 m;std::memcpy(m.v,prevRelativeInverse,64);
+                double inv[16];valid=WosCascades::Inverse(m,inv);
+                for(unsigned r=0;r<4&&valid;++r)for(unsigned col=0;col<4;++col){
+                    double v=inv[r*4+col];
+                    if(col==3)v+=inv[r*4]*delta[0]+inv[r*4+1]*delta[1]+inv[r*4+2]*delta[2];
+                    if(!std::isfinite(v)){valid=false;break;}
+                    prevVP[r*4+col]=float(v);
+                }
+            }
+            const float tv[4]={valid?1.f:0.f,.15f,.05f,.02f};
+            const float cd[4]={float(delta[0]),float(delta[1]),float(delta[2]),0.f};
+            const float hs[4]={marchWidth?1.f/float(marchWidth):0.f,marchHeight?1.f/float(marchHeight):0.f,0.f,0.f};
+            const unsigned from=historyIndex,to=historyIndex^1u;
+            check(d->SetSamplerState(1,D3DSAMP_MINFILTER,D3DTEXF_POINT));
+            check(d->SetSamplerState(1,D3DSAMP_MAGFILTER,D3DTEXF_POINT));
+            check(d->SetSamplerState(1,D3DSAMP_MIPFILTER,D3DTEXF_NONE));
+            check(d->SetSamplerState(1,D3DSAMP_ADDRESSU,D3DTADDRESS_CLAMP));
+            check(d->SetSamplerState(1,D3DSAMP_ADDRESSV,D3DTADDRESS_CLAMP));
+            check(d->SetSamplerState(1,D3DSAMP_SRGBTEXTURE,0));
+            check(d->SetPixelShaderConstantF(4,prevVP,4));
+            check(d->SetPixelShaderConstantF(8,tv,1));
+            check(d->SetPixelShaderConstantF(9,cd,1));
+            check(d->SetPixelShaderConstantF(10,hs,1));
+            check(d->SetRenderTarget(0,historySurface[to]));
+            check(d->SetTexture(0,marchTexture));
+            check(d->SetTexture(1,historyTexture[from]));
+            check(d->SetPixelShader(temporalShader));
+            if(ok)ok=WosIndirect::Quad(d,marchWidth,marchHeight);
+            check(d->SetTexture(1,nullptr));
+            if(ok){
+                historyIndex=to;compositeInput=historyTexture[to];
+                std::memcpy(prevRelativeInverse,relativeInverse,64);
+                for(int i=0;i<3;++i)prevOrigin[i]=origin[i];
+                prevScene=scene;historyLatched=true;
+            }
+        }
+        resolvedMarchTexture=compositeInput;
+        check(d->SetTexture(0,compositeInput));
         check(d->SetRenderTarget(0,target));
         check(d->SetPixelShader(compositeShader));
         check(d->SetRenderState(D3DRS_ALPHABLENDENABLE,TRUE));
@@ -372,13 +473,14 @@ struct SkyScope{
     DWORD savedSampler[5]={};float savedConstant[4]={};bool bound=false;
     static constexpr D3DSAMPLERSTATETYPE kStates[5]={D3DSAMP_MINFILTER,D3DSAMP_MAGFILTER,D3DSAMP_MIPFILTER,D3DSAMP_ADDRESSU,D3DSAMP_ADDRESSV};
     SkyScope(IDirect3DDevice9*device,bool bloom){
-        if(!bloom||!skyGlowReady||!marchTexture||!device)return;
+        IDirect3DTexture9* skyTex=resolvedMarchTexture?resolvedMarchTexture:marchTexture;
+        if(!bloom||!skyGlowReady||!skyTex||!device)return;
         d=device;
         if(FAILED(d->GetTexture(5,&savedTexture)))savedTexture=nullptr;
         for(int i=0;i<5;++i)d->GetSamplerState(5,kStates[i],&savedSampler[i]);
         d->GetPixelShaderConstantF(37,savedConstant,1);
         const DWORD values[5]={D3DTEXF_POINT,D3DTEXF_POINT,D3DTEXF_NONE,D3DTADDRESS_CLAMP,D3DTADDRESS_CLAMP};
-        bool ok=SUCCEEDED(d->SetTexture(5,marchTexture));
+        bool ok=SUCCEEDED(d->SetTexture(5,skyTex));
         for(int i=0;i<5;++i)ok=SUCCEEDED(d->SetSamplerState(5,kStates[i],values[i]))&&ok;
         const float info[4]={float(marchWidth),float(marchHeight),strength,ok?11.f:0.f};
         ok=SUCCEEDED(d->SetPixelShaderConstantF(37,info,1))&&ok;
@@ -394,6 +496,7 @@ struct SkyScope{
 };
 static void FrameEnd(){
     skyGlowReady=false;
+    ++temporalFrameNumber;
     lastFrames=frames;frames=0;
     lastLocalFrames=localFrames;localFrames=0;
     lastShaftCount=shaftCount;lastShaftShadowed=shaftShadowed;lastShaftObserved=shaftObserved;

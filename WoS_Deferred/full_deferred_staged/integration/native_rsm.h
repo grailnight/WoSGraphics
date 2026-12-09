@@ -2,10 +2,10 @@
 // Current native shadow maps -> geometric normal + diffuse sun source -> GI.
 // Include after native_indirect/native_material_context/rsm_geometry_capture.
 #include <optional>
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/rsm_runtime_staged/production_engine_reader.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/rsm_material_packet_staged/packet_current_draw.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/rsm_flux_mrt_staged/runtime_writer.h"
-#include "B:/Games/Spider Man - Web of Shadows/WoS_Deferred/rsm_gather_runtime_staged/d3d9_renderer.h"
+#include "WoS_Deferred/rsm_runtime_staged/production_engine_reader.h"
+#include "WoS_Deferred/rsm_material_packet_staged/packet_current_draw.h"
+#include "WoS_Deferred/rsm_flux_mrt_staged/runtime_writer.h"
+#include "WoS_Deferred/rsm_gather_runtime_staged/d3d9_renderer.h"
 namespace WosNativeRSM {
 static WosRsmRuntime::ProductionBridge bridge;
 static WosStagedCurrentPacket::Gates gates;

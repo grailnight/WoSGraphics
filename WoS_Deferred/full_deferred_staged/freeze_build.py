@@ -7,7 +7,7 @@ IMGUI=GAME/'WoS_VolumetricClouds/tools/imgui'
 
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def snapshot():
-    queue=[ROOT/'integration/wos_clouds_menu.cpp']+[IMGUI/p for p in ('imgui.cpp','imgui_draw.cpp','imgui_tables.cpp','imgui_widgets.cpp','backends/imgui_impl_win32.cpp','backends/imgui_impl_dx9.cpp')]
+    queue=[ROOT/'integration/wos_clouds_menu.cpp',ROOT/'integration/winmm_proxy.cpp']+[IMGUI/p for p in ('imgui.cpp','imgui_draw.cpp','imgui_tables.cpp','imgui_widgets.cpp','backends/imgui_impl_win32.cpp','backends/imgui_impl_dx9.cpp')]
     queue += [ROOT/'build_integration.ps1',ROOT/'prepare_integration.py',ROOT/'build/winmm.generated.def',Path(__file__)]
     found={}
     while queue:
@@ -17,7 +17,7 @@ def snapshot():
         found[p]=sha(p)
         if p.suffix not in ('.cpp','.h','.hpp'):continue
         for inc in re.findall(r'^\s*#\s*include\s*"([^"]+)"',p.read_text(errors='replace'),re.M):
-            options=[p.parent/inc,IMGUI/inc,IMGUI/'backends'/inc]
+            options=[p.parent/inc,GAME/inc,IMGUI/inc,IMGUI/'backends'/inc]
             match=next((q.resolve() for q in options if q.is_file()),None)
             if match:queue.append(match)
             # Optional/platform-disabled includes are validated by the compiler.
