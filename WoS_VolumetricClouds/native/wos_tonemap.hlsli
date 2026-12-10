@@ -10,7 +10,10 @@
 #define WOS_TONEMAP_INCLUDED
 
 float4 gWoSTone     : register(c14); // mode, exposure compensation EV, grade amount, magic
-float4 gWoSExposure : register(c15); // min EV, max EV, AgX punch, unused
+#ifndef WOS_EXPOSURE_REG_DEFINED
+#define WOS_EXPOSURE_REG_DEFINED
+float4 gWoSExposure : register(c15); // min EV, max EV, AgX punch, dayCycle celestial mask (0=legacy, 2+solar-lunar=smooth)
+#endif
 
 static const float kWoSToneMagic = 7.0;
 

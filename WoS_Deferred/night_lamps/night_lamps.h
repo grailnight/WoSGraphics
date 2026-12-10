@@ -120,22 +120,33 @@ static void Observe(IDirect3DDevice9* d, int worldRegister, const float scale[4]
     }
 }
 
-// Night ramp from the clock: lamps come on 18:00-19:00 and go off 05:30-06:30.
-static float ClockNight(unsigned secondsOfDay) {
-    const float h = float(secondsOfDay % 86400) / 3600.0f;
-    if (h >= 19.0f || h < 5.5f) return 1.0f;
-    if (h >= 18.0f) return h - 18.0f;
-    if (h < 6.5f) return 6.5f - h;
+static float Smooth01(float x) {
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    return x * x * x * (x * (x * 6.0f - 15.0f) + 10.0f);
+}
+
+// Smooth night ramp from continuous hours: lamps warm up 18:15-19:45 and fade off 04:30-06:00.
+static float ClockNightHours(float hours) {
+    float h = std::fmod(hours, 24.0f);
+    if (h < 0.0f) h += 24.0f;
+    if (h >= 19.75f || h < 4.5f) return 1.0f;
+    if (h >= 18.25f) return Smooth01((h - 18.25f) / 1.5f);
+    if (h < 6.0f) return Smooth01((6.0f - h) / 1.5f);
     return 0.0f;
+}
+
+static float ClockNight(unsigned secondsOfDay) {
+    return ClockNightHours(float(secondsOfDay % 86400) / 3600.0f);
 }
 
 // Once per frame (EndScene): night factor, forgetting, selection for the next frame.
 struct ExternalLamp { float x, y, z, range, r, g, b; uint32_t kind; };
 static_assert(sizeof(ExternalLamp) == 32, "ExternalLamp layout");
 
-static void UpdateExternal(bool clockRunning, unsigned secondsOfDay, bool skyNight, const ExternalLamp* list, unsigned count) {
-    night = clockRunning ? ClockNight(secondsOfDay) : 0.0f;
-    if (skyNight) night = 1.0f;
+static void UpdateExternal(bool clockRunning, float hoursOfDay, bool skyNight, const ExternalLamp* list, unsigned count) {
+    // Follow the smooth clock ramp when the cycle is running; fall back to boolean skyNight only when clock is frozen.
+    night = clockRunning ? ClockNightHours(hoursOfDay) : (skyNight ? 1.0f : 0.0f);
     pickCount = 0;
     if (!Active()) { status = mode == 0 ? "Night lamps off" : "Night lamps waiting for night"; return; }
     if (!originValid) { status = "Night lamps waiting for the camera"; return; }
@@ -171,9 +182,9 @@ static void UpdateExternal(bool clockRunning, unsigned secondsOfDay, bool skyNig
     status = n ? "SA 2DFX night lights lit" : "SA 2DFX night lights: none nearby";
 }
 
-static void Update(bool clockRunning, unsigned secondsOfDay, bool skyNight) {
-    night = clockRunning ? ClockNight(secondsOfDay) : 0.0f;
-    if (skyNight) night = 1.0f;
+static void Update(bool clockRunning, float hoursOfDay, bool skyNight) {
+    // Follow the smooth clock ramp when the cycle is running; fall back to boolean skyNight only when clock is frozen.
+    night = clockRunning ? ClockNightHours(hoursOfDay) : (skyNight ? 1.0f : 0.0f);
     pickCount = 0;
     if (!Active()) { status = mode == 0 ? "Night lamps off" : "Night lamps waiting for night"; return; }
     const double now = Now();

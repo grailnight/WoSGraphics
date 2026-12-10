@@ -133,21 +133,29 @@ float4 main(float2 screenUV : TEXCOORD0, float2 pixelPos : VPOS) : COLOR0
 
     float profileId = WoSSkyProfileId();
     profileId = abs(profileId - 1.0) < 0.5 ? profileId : -1.0;
-    [branch] if (profileId >= 0.0)
+    #ifdef CLOUD_LIVE_MENU
+    // gCloudShape.w >= 0.5 carries (1.0 + smoothNoonWeight) when day/night cycle is active,
+    // replacing the abrupt Act1_noon texture-tag pop with a continuous 24h blend.
+    float noonBlend = (gCloudShape.w >= 0.5) ? saturate(gCloudShape.w - 1.0) : (profileId >= 0.0 ? 1.0 : 0.0);
+    #else
+    float noonBlend = profileId >= 0.0 ? 1.0 : 0.0;
+    #endif
+    [branch] if (noonBlend > 0.001)
     {
         float3 profileHorizon, profileMiddle, profileZenith;
-        WoSProfileColors(profileId, profileHorizon, profileMiddle, profileZenith);
+        WoSProfileColors(1.0, profileHorizon, profileMiddle, profileZenith);
         // Natural airy NYC daytime sky: soft atmospheric horizon haze, balanced cerulean
         // mid-sky behind skyscrapers, and a calm zenith without oversaturated royal blue.
         float3 noonHorizon = lerp(profileHorizon, float3(0.62, 0.74, 0.86), 0.58);
         float3 noonMiddle  = lerp(profileMiddle,  float3(0.24, 0.47, 0.76), 0.68);
         float3 noonZenith  = lerp(profileZenith,  float3(0.095, 0.24, 0.52), 0.65);
-        baseSky = lerp(noonHorizon, noonMiddle, smoothstep(0.02, 0.36, height));
-        baseSky = lerp(baseSky, noonZenith, smoothstep(0.26, 0.92, height));
-        baseSky = lerp(max(gFogColor.rgb, 0.0), baseSky, smoothstep(0.0, 0.06, height));
+        float3 noonSky = lerp(noonHorizon, noonMiddle, smoothstep(0.02, 0.36, height));
+        noonSky = lerp(noonSky, noonZenith, smoothstep(0.26, 0.92, height));
+        noonSky = lerp(max(gFogColor.rgb, 0.0), noonSky, smoothstep(0.0, 0.06, height));
+        baseSky = lerp(baseSky, noonSky, noonBlend);
     }
 
-    float ditherScale = profileId >= 0.0 ? saturate(max(max(baseSky.r, baseSky.g), baseSky.b) * 4.0) : 1.0;
+    float ditherScale = lerp(1.0, saturate(max(max(baseSky.r, baseSky.g), baseSky.b) * 4.0), noonBlend);
     baseSky += SkyIGN(pixelPos) * SKY_DITHER * ditherScale;
 
     // Optional 2D skybox clouds (active only when F3 Sky Cloud Opacity > 0).

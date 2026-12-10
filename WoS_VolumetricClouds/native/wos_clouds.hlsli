@@ -17,6 +17,10 @@ float4 gCloudParams      : register(c20);
 float4 gCloudShape       : register(c21);
 float4 gCloudSunRadiance : register(c16);
 float4 gCloudAmbient     : register(c17);
+#ifndef WOS_EXPOSURE_REG_DEFINED
+#define WOS_EXPOSURE_REG_DEFINED
+float4 gWoSExposure      : register(c15); // min EV, max EV, AgX punch, dayCycle solar mask (0=legacy, 1+mask=smooth)
+#endif
 
 #ifndef WOS_CLOUD_STEPS
 #define WOS_CLOUD_STEPS 56
@@ -126,8 +130,9 @@ float3 WoSCloudMarch(float3 origin, float3 ray, WoSCloudRay segment, float3 sunD
     float3 wind = float3(gCloudShape.w, 0.0, gCloudShape.w * 0.35);
 
     float brightness = gCloudShape.z;
+    float solarMask = (gWoSExposure.w >= 0.5) ? saturate(gWoSExposure.w - 2.0) : 1.0;
     float sunDay = smoothstep(-0.06, 0.08, sunDirection.y);
-    float goldenHour = smoothstep(0.34, 0.01, sunDirection.y) * sunDay;
+    float goldenHour = smoothstep(0.34, 0.01, sunDirection.y) * sunDay * solarMask;
 
     // Dramatic cinematic atmospheric palette: deep stormy slate-charcoal undersides
     // contrasting blazing golden backlit silver-lining rims (zero dusty-pink cast).
@@ -152,7 +157,10 @@ float3 WoSCloudMarch(float3 origin, float3 ray, WoSCloudRay segment, float3 sunD
         // Softly compress extreme sun radiance while keeping luminous golden-hour rim energy.
         litColor = (rawSun / (1.0 + rawSun * 0.28)) * (brightness * 1.24);
     }
-    litColor *= lerp(float3(1.0, 0.98, 0.94), float3(1.22, 0.88, 0.56), goldenHour * 0.68) * (sunDay * 0.78 * lerp(0.05, 1.0, skyDay));
+    // During the night moon arc (solarMask == 0), keep moonlit cloud rims restrained & cool silver
+    // instead of applying warm sunset golden-hour tint to the rising moon.
+    float directArcScale = lerp(0.18, 1.0, solarMask);
+    litColor *= lerp(float3(1.0, 0.98, 0.94), float3(1.22, 0.88, 0.56), goldenHour * 0.68) * (sunDay * 0.78 * lerp(0.05, 1.0, skyDay) * directArcScale);
 
     // Pack phase terms into one float4 to stay lean on ps_3_0 temp registers.
     // Strong forward Mie silver-lining makes thin cloud wisps blaze gold around the sun.

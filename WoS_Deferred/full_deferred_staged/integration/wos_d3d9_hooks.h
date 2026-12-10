@@ -119,10 +119,10 @@ static HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9 *device)
         const void* saLightsRaw = nullptr;
         const unsigned saLightsCount = WosCascadeProbe::SaCasters::NightLights(&saLightsRaw);
         WosNightLamps::UpdateExternal(
-            WosDayCycle::enabled && WosDayCycle::clockValid, WosDayCycle::seconds, WosNightReflection::night,
+            WosDayCycle::enabled && WosDayCycle::clockValid, WosDayCycle::CurrentHours(), WosNightReflection::night,
             static_cast<const WosNightLamps::ExternalLamp*>(saLightsRaw), saLightsCount);
     } else {
-        WosNightLamps::Update(WosDayCycle::enabled && WosDayCycle::clockValid, WosDayCycle::seconds, WosNightReflection::night);
+        WosNightLamps::Update(WosDayCycle::enabled && WosDayCycle::clockValid, WosDayCycle::CurrentHours(), WosNightReflection::night);
     }
     WosNightLamps::WriteStatus();
     MaybeEndDump();
@@ -215,7 +215,7 @@ struct BloomPasses {
         lampSky.emplace(device, isBloom);
         karisBloom.emplace(device, isBloom);
         WosDeferred::ReleaseMrtForNative(device);
-        if(!WosProbe::suppress&&!WosDeferred::busy&&sk==kShaderCloud)WosSkyIBL::Capture(device,WosIndirectCamera::CurrentScene());
+        if(!WosProbe::suppress&&!WosDeferred::busy&&sk==kShaderCloud)WosSkyIBL::Capture(device,WosIndirectCamera::CurrentScene(),WosDayCycle::SmoothActive(),WosDayCycle::NoonSkyWeight());
     }
     BloomPasses(const BloomPasses&) = delete;
     BloomPasses& operator=(const BloomPasses&) = delete;

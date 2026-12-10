@@ -24,7 +24,7 @@ float4 gWoSLampSkyInfo     : register(c37); // w = 11 when s5 holds this frame's
 #include "wos_clouds.hlsli"
 #include "wos_tonemap.hlsli"
 
-// Subtle procedural starfield for clear night skies (occluded automatically by clouds).
+// Subtle procedural starfield for clear night skies (occluded automatically by moon & clouds).
 float WoSNightStars(float3 dir)
 {
     float3 cell = floor(dir * 260.0);
@@ -35,6 +35,40 @@ float WoSNightStars(float3 dir)
     float d2 = dot(f, f);
     float star = exp(-d2 * 48.0) * saturate((h - 0.9965) / 0.0035);
     return star * smoothstep(0.08, 0.35, dir.y);
+}
+
+// Procedural lunar maria & highland surface shading (runs only inside the moon disc).
+float WoSMoonHash(float2 p)
+{
+    float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float WoSMoonNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = WoSMoonHash(i);
+    float b = WoSMoonHash(i + float2(1.0, 0.0));
+    float c = WoSMoonHash(i + float2(0.0, 1.0));
+    float d = WoSMoonHash(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float WoSMoonSurface(float2 uv, float z)
+{
+    float2 lp = uv / (0.62 + 0.38 * z);
+    float m = WoSMoonNoise(lp * 2.1 + float2(1.7, -0.8)) * 0.56
+            + WoSMoonNoise(lp * 4.5 + float2(5.2,  2.1)) * 0.29
+            + WoSMoonNoise(lp * 9.2 + float2(-3.1, 6.4)) * 0.15;
+    float maria = smoothstep(0.38, 0.66, m);
+    float detail = WoSMoonNoise(lp * 16.0 + float2(11.3, -4.7));
+    float albedo = (1.0 - maria * 0.56) * (0.88 + 0.22 * detail);
+    float ndotl = saturate(dot(float3(uv, z), float3(0.22, 0.12, 0.968)));
+    float shade = pow(max(ndotl, 1e-4), 0.58) * (0.72 + 0.28 * pow(max(z, 1e-4), 0.42));
+    return albedo * shade;
 }
 
 // Triangular IGN micro-dither eliminates 8-bit banding in skies and fog.
@@ -87,11 +121,15 @@ float4 main(float2 uv : TEXCOORD0, float2 pixelPosition : VPOS) : COLOR0
 
     [branch] if (surface.isSky > 0.5 && ready > 0.5)
     {
-        // Gate daytime sun glow/disc by actual sky brightness as well as elevation.
+        // Gate daytime sun and nighttime moon by actual sky brightness, elevation, and smooth
+        // day-cycle celestial mask (c15.w: 0 = legacy, 2 + solarMask - lunarMask = smooth cycle).
+        bool dayCycleSmooth = (gWoSExposure.w >= 0.5);
         float skyLuma = WoSLuma(max(source, 0.0));
         float skyAmbLuma = (gCloudAmbient.w == 11.0) ? WoSLuma(max(gCloudAmbient.rgb, 0.0)) : skyLuma;
         float skyDay = smoothstep(0.055, 0.24, max(skyLuma * 0.75, skyAmbLuma));
-        float sunDay = smoothstep(-0.04, 0.08, sunDirection.y) * skyDay;
+        float solarMask = dayCycleSmooth ? saturate(gWoSExposure.w - 2.0) : 1.0;
+        float lunarMask = dayCycleSmooth ? saturate(2.0 - gWoSExposure.w) : (1.0 - skyDay);
+        float sunDay = smoothstep(-0.04, 0.08, sunDirection.y) * skyDay * solarMask;
         float elev = saturate(surface.worldDirection.y);
         // Multi-scale physical Mie circumsolar glow: radiant champagne-gold bloom around
         // the sun & along the horizon band (warmest near golden hour, clean crisp at noon).
@@ -109,11 +147,38 @@ float4 main(float2 uv : TEXCOORD0, float2 pixelPosition : VPOS) : COLOR0
         float limbDark = sqrt(max(1.0 - rNorm * rNorm * 0.78, 0.0));
         float sunCorona = exp2(-sunAngle * sunAngle / 0.0016) * 0.95
                         + exp2(-sunAngle * sunAngle / 0.026)  * 0.42;
-        float sunVis = smoothstep(-0.015, 0.025, sunDirection.y) * skyDay;
+        float sunVis = smoothstep(-0.015, 0.025, sunDirection.y) * skyDay * solarMask;
         hdr += sunRadiance * (discMask * (12.0 * limbDark + 3.0) + sunCorona * mieTint) * sunVis;
 
-        // Subtle crisp starfield on clear dark nights (clouds occlude it below).
-        float nightMask = (1.0 - skyDay) * smoothstep(0.12, 0.02, WoSLuma(hdr));
+        // Textured full/gibbous Moon & cool atmospheric halo along the live lunar arc.
+        float moonVis = smoothstep(-0.015, 0.03, sunDirection.y) * lunarMask;
+        float moonDisc = 0.0;
+        [branch] if (moonVis > 0.005)
+        {
+            float moonRadius = 0.026;
+            float moonWarm = exp(-max(sunDirection.y, 0.0) * 6.5);
+            float3 moonColor = lerp(float3(0.95, 0.96, 1.00), float3(1.06, 0.91, 0.72), moonWarm * 0.75);
+            float3 haloColor = lerp(float3(0.60, 0.74, 0.98), float3(0.96, 0.78, 0.58), moonWarm * 0.65);
+            float moonHalo = exp2(-sunAngle * sunAngle / 0.0018) * 0.28
+                           + exp2(-sunAngle * sunAngle / 0.016)  * 0.055;
+            hdr += haloColor * (moonHalo * moonVis);
+
+            [branch] if (sunAngle < moonRadius + sunEdge * 2.0)
+            {
+                moonDisc = 1.0 - smoothstep(moonRadius - sunEdge, moonRadius + sunEdge, sunAngle);
+                float3 moonRef = abs(sunDirection.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+                float3 moonRight = normalize(cross(moonRef, sunDirection));
+                float3 moonUp = cross(sunDirection, moonRight);
+                float3 delta = surface.worldDirection - sunDirection * cosSun;
+                float2 mUV = float2(dot(delta, moonRight), dot(delta, moonUp)) / moonRadius;
+                float mZ = sqrt(max(1.0 - dot(mUV, mUV), 0.0));
+                float surf = WoSMoonSurface(mUV, mZ);
+                hdr += moonColor * (moonDisc * (surf * 5.8) * moonVis);
+            }
+        }
+
+        // Subtle crisp starfield on clear dark nights (occluded behind moon disc & clouds).
+        float nightMask = (1.0 - skyDay) * smoothstep(0.12, 0.02, WoSLuma(hdr)) * (1.0 - moonDisc * moonVis);
         if (nightMask > 0.01)
             hdr += float3(0.78, 0.86, 1.0) * (WoSNightStars(surface.worldDirection) * 0.85 * nightMask);
     }

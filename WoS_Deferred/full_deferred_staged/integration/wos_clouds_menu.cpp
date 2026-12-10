@@ -737,14 +737,22 @@ static void ApplyVolumetricConstants(IDirect3DDevice9 *device)
     device->SetPixelShaderConstantF(22, camera, 1);
 }
 
+static bool DayCycleSmoothActive();
+static float DayCycleNoonWeight();
+static float DayCycleSolarMask();
+static float DayCycleLunarMask();
+
 // gCloudParams/gCloudShape drive the retired flat layer inside the sky shader.
 // The fourth component of gCloudParams is its opacity: zero, so the layer never
 // contributes, and the registers are never left to whatever drew before us.
+// gCloudShape.w carries the continuous day-cycle midday sky weight (1 + [0..1])
+// while the smooth day cycle is active, or 0 for legacy profile-marker detection.
 static void ApplyCloudConstants(IDirect3DDevice9 *device)
 {
     CaptureStylePalette(device);
+    const float noonWeight = DayCycleSmoothActive() ? (1.0f + DayCycleNoonWeight()) : 0.0f;
     const float params[4] = { 0.030f, 0.66f, 0.66f, 0.0f };
-    const float shape[4] = { 0.090f, 0.52f, 1.0f, 0.0f };
+    const float shape[4] = { 0.090f, 0.52f, 1.0f, noonWeight };
     device->SetPixelShaderConstantF(20, params, 1);
     device->SetPixelShaderConstantF(21, shape, 1);
 }
@@ -990,16 +998,19 @@ static void ApplyLightingConstants(IDirect3DDevice9 *device)
         for (int i = 0; i < 3; ++i) fog_rgb[i] += (g_style_palette.fog[i] - fog_rgb[i]) * amount;
     }
     const float fog_color[4] = { fog_rgb[0], fog_rgb[1], fog_rgb[2], g_lighting.fog_max };
+    const bool smoothDay = DayCycleSmoothActive();
+    const float solarMask = smoothDay ? DayCycleSolarMask() : 1.0f;
+    const float lunarMask = smoothDay ? DayCycleLunarMask() : 0.0f;
     const float cloudSunTransmittance = g_cloud_sun_transmittance;
     const float inscatter[4] = { g_lighting.inscatter_color[0], g_lighting.inscatter_color[1],
-                                 g_lighting.inscatter_color[2], g_lighting.inscatter * cloudSunTransmittance };
+                                 g_lighting.inscatter_color[2], g_lighting.inscatter * cloudSunTransmittance * solarMask };
     float sun[4], cloudRadiance[4];
     WosCloudSunSync::Constants(g_lighting.sun_dir,g_lighting.inscatter_focus,sun,cloudRadiance);
     device->SetPixelShaderConstantF(16,cloudRadiance,1);
     float cloudAmbient[4];
     CloudAmbientConstant(cloudAmbient);
     device->SetPixelShaderConstantF(17, cloudAmbient, 1);
-    const float shafts[4] = { g_lighting.shaft_strength * cloudSunTransmittance, g_lighting.shaft_length,
+    const float shafts[4] = { g_lighting.shaft_strength * cloudSunTransmittance * solarMask, g_lighting.shaft_length,
                               g_lighting.shaft_threshold, g_lighting.sky_haze };
 
     const bool ready = g_lighting.enabled && g_cam_valid && g_depth_valid && g_inverse_projection_valid;
@@ -1025,7 +1036,7 @@ static void ApplyLightingConstants(IDirect3DDevice9 *device)
     const float tone[4] = { static_cast<float>(g_lighting.tone_mode), g_lighting.exposure_ev,
                             g_lighting.grade_amount, 7.0f };
     const float exposure[4] = { g_lighting.exposure_min_ev, g_lighting.exposure_max_ev,
-                                g_lighting.agx_punch, 0.0f };
+                                g_lighting.agx_punch, smoothDay ? (2.0f + solarMask - lunarMask) : 0.0f };
     device->SetPixelShaderConstantF(14, tone, 1);
     device->SetPixelShaderConstantF(15, exposure, 1);
 
@@ -1420,6 +1431,10 @@ static void DrawLightingTab(bool &changed)
 #include "WoS_Deferred/full_deferred_staged/integration/native_karis_bloom.h"
 #include "WoS_Deferred/night_reflection/night_reflection.h"
 #include "WoS_Deferred/day_cycle/day_cycle.h"
+static bool DayCycleSmoothActive() { return WosDayCycle::SmoothActive(); }
+static float DayCycleNoonWeight() { return WosDayCycle::NoonSkyWeight(); }
+static float DayCycleSolarMask() { return WosDayCycle::SolarMask(); }
+static float DayCycleLunarMask() { return WosDayCycle::LunarMask(); }
 #include "WoS_Deferred/full_deferred_staged/integration/streaming_tune.h"
 namespace WosCascadeShadowBridge {
 static bool Prepare(IDirect3DDevice9*d,unsigned request){

@@ -16,6 +16,7 @@ static IDirect3DBaseTexture9* profileTexture=nullptr;
 static IDirect3DDevice9* owner=nullptr;
 static IDirect3DPixelShader9* shader=nullptr;
 static int profile=-1;
+static bool smoothProfile=false;
 static float colors[12]={};
 static uint32_t skyScene=0;
 static uint64_t serial=1,captured=0;
@@ -26,7 +27,7 @@ static void Reset(){
     if(shader)shader->Release();shader=nullptr;
     for(auto& t:lookup){if(t)t->Release();t=nullptr;}
     if(profileTexture)profileTexture->Release();profileTexture=nullptr;
-    owner=nullptr;valid=false;skyScene=0;captured=0;profile=-1;
+    owner=nullptr;valid=false;skyScene=0;captured=0;profile=-1;smoothProfile=false;
 }
 static int Profile(IDirect3DTexture9*t){
     D3DSURFACE_DESC desc={};
@@ -48,7 +49,7 @@ static int Profile(IDirect3DTexture9*t){
 }
 // Call ONLY for the classified main sky pass, before the deferred resolve.
 // Current scene identity and frame age prevent a previous level lighting interiors.
-static void Capture(IDirect3DDevice9*d,uint32_t scene){
+static void Capture(IDirect3DDevice9*d,uint32_t scene,bool dayCycleSmooth=false,float noonWeight=0.f){
     if(!scene)return;
     D3DVIEWPORT9 vp={};if(FAILED(d->GetViewport(&vp))||vp.Width<640||vp.Height<360)return;
     if(owner&&owner!=d)Reset();owner=d;
@@ -63,21 +64,41 @@ static void Capture(IDirect3DDevice9*d,uint32_t scene){
         if(SUCCEEDED(bound->QueryInterface(IID_IDirect3DTexture9,reinterpret_cast<void**>(&t)))){profile=Profile(t);t->Release();}
     }
     bound->Release();
-    if(profile>=0){for(int i=0;i<12;++i)colors[i]=WosSkyIBLData::palette[profile][i];}
-    else {
-        // Hue-preserving atmospheric IBL matching rvb_skybox_gradient.hlsl (no neon violet/pink cast).
-        auto grade=[](const float* src,float sat,float lumaPow,float scale,float* dst){
-            float c[3]={(std::max)(src[0],0.f),(std::max)(src[1],0.f),(std::max)(src[2],0.f)};
-            float minRB=(std::min)(c[0],c[2]);
-            c[1]=c[1]+((std::max)(c[1],minRB*.94f)-c[1])*.55f;
-            float luma=c[0]*.2126f+c[1]*.7152f+c[2]*.0722f;
-            if(luma<=1e-5f){dst[0]=dst[1]=dst[2]=0.f;return;}
-            float target=std::pow(luma,lumaPow)*scale/luma;
-            for(int i=0;i<3;++i)dst[i]=(std::max)(luma+(c[i]-luma)*sat,0.f)*target;
-        };
-        grade(native+4,1.28f,1.15f,.90f,colors);
-        grade(native+0,1.12f,1.12f,.86f,colors+4);
-        grade(native+8,1.38f,1.55f,.46f,colors+8);
+    // Hue-preserving atmospheric IBL matching rvb_skybox_gradient.hlsl (no neon violet/pink cast).
+    auto grade=[](const float* src,float sat,float lumaPow,float scale,float* dst){
+        float c[3]={(std::max)(src[0],0.f),(std::max)(src[1],0.f),(std::max)(src[2],0.f)};
+        float minRB=(std::min)(c[0],c[2]);
+        c[1]=c[1]+((std::max)(c[1],minRB*.94f)-c[1])*.55f;
+        float luma=c[0]*.2126f+c[1]*.7152f+c[2]*.0722f;
+        if(luma<=1e-5f){dst[0]=dst[1]=dst[2]=0.f;return;}
+        float target=std::pow(luma,lumaPow)*scale/luma;
+        for(int i=0;i<3;++i)dst[i]=(std::max)(luma+(c[i]-luma)*sat,0.f)*target;
+    };
+    if(dayCycleSmooth){
+        // Smooth day/night cycle: stay continuously on the 3-band {horizon, middle, zenith}
+        // LUT half and blend toward Act1_noon palette by noonWeight so Act1_noon pack swaps
+        // never snap SkyIBL or reflections.
+        float h[3]={},z[3]={};
+        grade(native+4,1.28f,1.15f,.90f,h);
+        grade(native+8,1.38f,1.55f,.46f,z);
+        const float w=(std::min)((std::max)(noonWeight,0.f),1.f);
+        const float* noon=WosSkyIBLData::palette[1];
+        for(int i=0;i<3;++i){
+            const float m=h[i]+(z[i]-h[i])*.54f;
+            colors[i]  =h[i]+(noon[i]  -h[i])*w;
+            colors[4+i]=m   +(noon[4+i]-m   )*w;
+            colors[8+i]=z[i]+(noon[8+i]-z[i])*w;
+        }
+        colors[3]=colors[7]=colors[11]=0.f;
+        smoothProfile=true;
+    } else {
+        smoothProfile=false;
+        if(profile>=0){for(int i=0;i<12;++i)colors[i]=WosSkyIBLData::palette[profile][i];}
+        else {
+            grade(native+4,1.28f,1.15f,.90f,colors);
+            grade(native+0,1.12f,1.12f,.86f,colors+4);
+            grade(native+8,1.38f,1.55f,.46f,colors+8);
+        }
     }
     valid=true;skyScene=scene;captured=serial;++captures;
 }
@@ -91,7 +112,7 @@ static bool Upload(IDirect3DDevice9*d,unsigned slot,unsigned width,unsigned heig
 }
 // The caller's ALL state block must encompass Bind and the resolve draw.
 static bool Bind(IDirect3DDevice9*d,uint32_t scene){
-    float controls[4]={0,diffuseStrength,specularStrength,profile>=0?1.f:0.f};
+    float controls[4]={0,diffuseStrength,specularStrength,(smoothProfile||profile>=0)?1.f:0.f};
     bool ready=enabled&&valid&&scene==skyScene&&serial>=captured&&serial-captured<=1&&owner==d;
     if(ready){
         using namespace WosSkyIBLData;
